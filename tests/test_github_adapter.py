@@ -7,10 +7,12 @@ import httpx
 import pytest
 from lxml import etree
 
+import html2fb2.convert as convert
 from html2fb2.convert import (
     FB2_NS,
     XLINK_NS,
     CrawlLimitError,
+    FetchError,
     _parse_github_repo_url,
     convert_source,
     html_to_fb2,
@@ -264,6 +266,348 @@ def test_github_readme_falls_back_to_master_branch(
     validate_against_xsd(result.xml)
     assert "Текст из ветки master." in result.xml
     assert "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md" in records
+    assert records == [
+        "https://raw.githubusercontent.com/justxor/Harness_ru/main/README.md",
+        "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+    ]
+
+
+def test_github_readme_fast_path_main_does_not_call_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    handler = github_handler(records, {})
+
+    def guarded_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("https://api.github.com/"):
+            records.append(url)
+            return httpx.Response(500, text="api should not be called", request=request)
+        return handler(request)
+
+    with make_client(guarded_handler) as client:
+        result = convert_source(REPO_URL, client=client)
+    validate_against_xsd(result.xml)
+    assert records == [f"{RAW}/README.md"]
+
+
+def test_github_readme_api_fallback_uses_ref_for_crawl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
+    trunk_raw = "https://raw.githubusercontent.com/justxor/Harness_ru/trunk"
+    readme = (
+        "# Harness Engineering\n\n"
+        "Текст из нестандартного README.\n\n"
+        "[Руководство](docs/guide.md)\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url in (
+            f"{RAW}/README.md",
+            "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+        ):
+            return httpx.Response(404, text="not found", request=request)
+        if url == api_url:
+            assert request.headers.get("accept") == "application/vnd.github+json"
+            return httpx.Response(
+                200,
+                json={
+                    "name": "README.ru.md",
+                    "path": "README.ru.md",
+                    "download_url": f"{trunk_raw}/README.ru.md",
+                },
+                headers={"content-type": "application/json; charset=utf-8"},
+                request=request,
+            )
+        if url == f"{trunk_raw}/README.ru.md":
+            return httpx.Response(
+                200,
+                text=readme,
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        if url == f"{trunk_raw}/docs/guide.md":
+            return httpx.Response(
+                200,
+                text="# Руководство\n\nТекст руководства на trunk.\n",
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client, crawl=True)
+
+    validate_against_xsd(result.xml)
+    assert "Текст из нестандартного README." in result.xml
+    assert "Текст руководства на trunk." in result.xml
+    assert records == [
+        f"{RAW}/README.md",
+        "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+        api_url,
+        f"{trunk_raw}/README.ru.md",
+        f"{trunk_raw}/docs/guide.md",
+    ]
+    root = parse_fb2(result.xml)
+    hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert "https://github.com/justxor/Harness_ru/blob/trunk/docs/guide.md" in hrefs
+
+
+@pytest.mark.parametrize(
+    "download_url",
+    [
+        "https://raw.githubusercontent.com/other/Harness_ru/main/README.md",
+        "https://raw.githubusercontent.com/justxor/other/main/README.md",
+        "https://evil.example.com/justxor/Harness_ru/main/README.md",
+        "https://raw.githubusercontent.com/justxor/Harness_ru/main",
+    ],
+)
+def test_github_readme_api_rejects_invalid_download_url(
+    monkeypatch: pytest.MonkeyPatch, download_url: str
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url in (
+            f"{RAW}/README.md",
+            "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+        ):
+            return httpx.Response(404, text="not found", request=request)
+        if url == api_url:
+            return httpx.Response(
+                200,
+                json={"download_url": download_url},
+                headers={"content-type": "application/json; charset=utf-8"},
+                request=request,
+            )
+        if url == download_url:
+            return httpx.Response(
+                200,
+                text="# Чужой README\n\nSECRET FOREIGN README",
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        with pytest.raises(FetchError, match="download_url"):
+            convert_source(REPO_URL, client=client)
+
+    assert records == [
+        f"{RAW}/README.md",
+        "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+        api_url,
+    ]
+    assert download_url not in records
+
+
+def test_github_readme_api_404_reports_missing_readme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        records.append(str(request.url))
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        with pytest.raises(FetchError, match="Не удалось найти README"):
+            convert_source(REPO_URL, client=client)
+
+    assert records == [
+        f"{RAW}/README.md",
+        "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+        api_url,
+    ]
+
+
+def test_github_readme_api_metadata_limit_is_fetch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
+    oversized = b"{" + b" " * convert.GITHUB_API_MAX_METADATA_BYTES + b"}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == api_url:
+            return httpx.Response(
+                200,
+                content=oversized,
+                headers={"content-type": "application/json; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        with pytest.raises(FetchError, match="лимит"):
+            convert_source(REPO_URL, client=client)
+
+    assert records[-1] == api_url
+    assert len(records) == 3
+
+
+def test_github_readme_api_invalid_json_is_fetch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == api_url:
+            return httpx.Response(
+                200,
+                text="<html>not json</html>",
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        with pytest.raises(FetchError, match="некорректный JSON"):
+            convert_source(REPO_URL, client=client)
+
+    assert records[-1] == api_url
+
+
+@pytest.mark.parametrize("ref_field", ["url", "_links.self"])
+def test_github_readme_api_uses_metadata_ref_and_path_for_slash_branch(
+    monkeypatch: pytest.MonkeyPatch, ref_field: str
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
+    repo_raw = "https://raw.githubusercontent.com/justxor/Harness_ru"
+    branch_raw = f"{repo_raw}/feature/x"
+    self_url = (
+        "https://api.github.com/repos/justxor/Harness_ru/contents/README.md"
+        "?ref=feature%2Fx"
+    )
+    metadata: dict[str, object] = {
+        "path": "README.md",
+        "download_url": f"{branch_raw}/README.md",
+        "url": self_url,
+        "_links": {"self": self_url},
+    }
+    if ref_field == "_links.self":
+        metadata.pop("url")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url in (f"{RAW}/README.md", f"{repo_raw}/master/README.md"):
+            return httpx.Response(404, text="not found", request=request)
+        if url == api_url:
+            return httpx.Response(
+                200,
+                json=metadata,
+                headers={"content-type": "application/json; charset=utf-8"},
+                request=request,
+            )
+        if url == f"{branch_raw}/README.md":
+            return httpx.Response(
+                200,
+                text=(
+                    "# Harness Engineering\n\n"
+                    "Текст README на ветке с слэшем.\n\n"
+                    "[Руководство](docs/guide.md)\n"
+                ),
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        if url == f"{branch_raw}/docs/guide.md":
+            return httpx.Response(
+                200,
+                text="# Руководство\n\nТекст гайда на ветке feature/x.\n",
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client, crawl=True)
+
+    validate_against_xsd(result.xml)
+    assert "Текст README на ветке с слэшем." in result.xml
+    assert "Текст гайда на ветке feature/x." in result.xml
+    assert records == [
+        f"{RAW}/README.md",
+        f"{repo_raw}/master/README.md",
+        api_url,
+        f"{branch_raw}/README.md",
+        f"{branch_raw}/docs/guide.md",
+    ]
+    root = parse_fb2(result.xml)
+    hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert (
+        "https://github.com/justxor/Harness_ru/blob/feature/x/docs/guide.md"
+        in hrefs
+    )
+
+
+def test_github_readme_api_cross_host_redirect_keeps_graceful_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
+    evil_url = "https://evil.example.com/readme"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url in (
+            f"{RAW}/README.md",
+            "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+        ):
+            return httpx.Response(404, text="not found", request=request)
+        if url == api_url:
+            return httpx.Response(
+                302, headers={"location": evil_url}, request=request
+            )
+        if url == evil_url:
+            return httpx.Response(
+                200,
+                text="# Чужой API\n\nSECRET EVIL API",
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client)
+
+    validate_against_xsd(result.xml)
+    assert records == [
+        f"{RAW}/README.md",
+        "https://raw.githubusercontent.com/justxor/Harness_ru/master/README.md",
+        api_url,
+    ]
+    assert evil_url not in records
+    assert "SECRET EVIL API" not in result.xml
+    assert "Чужой API" not in result.xml
+    assert "Материал недоступен" in result.xml
+    assert any(
+        "Недоступен документ" in warning and "неразрешённый" in warning
+        for warning in result.warnings
+    )
 
 
 def test_github_crawl_enforces_document_limit(
@@ -306,10 +650,12 @@ def test_github_raw_cross_host_redirect_linked_document_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     freezetime(monkeypatch)
+    records: list[str] = []
     evil_url = "https://evil.example.com/readme.md"
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
+        records.append(url)
         if url == f"{RAW}/README.md":
             return httpx.Response(
                 200,
@@ -334,6 +680,8 @@ def test_github_raw_cross_host_redirect_linked_document_is_unavailable(
         result = convert_source(REPO_URL, client=client, crawl=True)
 
     validate_against_xsd(result.xml)
+    assert records == [f"{RAW}/README.md", f"{RAW}/docs/guide.md"]
+    assert evil_url not in records
     assert "SECRET EVIL GITHUB" not in result.xml
     assert "Чужой документ" not in result.xml
     assert any(
@@ -354,10 +702,12 @@ def test_github_raw_cross_host_redirect_root_readme_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     freezetime(monkeypatch)
+    records: list[str] = []
     evil_url = "https://evil.example.com/readme.md"
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
+        records.append(url)
         if url == f"{RAW}/README.md":
             return httpx.Response(
                 302, headers={"location": evil_url}, request=request
@@ -375,6 +725,8 @@ def test_github_raw_cross_host_redirect_root_readme_is_unavailable(
         result = convert_source(REPO_URL, client=client)
 
     validate_against_xsd(result.xml)
+    assert records == [f"{RAW}/README.md"]
+    assert evil_url not in records
     assert "SECRET EVIL ROOT" not in result.xml
     assert "Чужой README" not in result.xml
     assert "Материал недоступен" in result.xml

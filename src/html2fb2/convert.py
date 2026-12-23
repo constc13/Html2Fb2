@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from html import escape as _html_escape
 from pathlib import Path
-from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, quote, unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
@@ -36,6 +37,8 @@ CRAWL_MAX_DOCUMENTS = 30
 CRAWL_MIN_DELAY = 1.0
 CRAWL_MAX_PAGE_BYTES = 5 * 1024 * 1024
 CRAWL_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+CRAWL_MAX_REDIRECTS = 5
+GITHUB_API_MAX_METADATA_BYTES = 1024 * 1024
 IMAGE_MAX_COUNT = 50
 IMAGE_MAX_BYTES = 3 * 1024 * 1024
 IMAGE_MAX_TOTAL_BYTES = 30 * 1024 * 1024
@@ -66,6 +69,7 @@ IMAGE_HOSTS_BY_SITE = {
 }
 HABR_PAGE_HOSTS = frozenset({"habr.com", "www.habr.com"})
 GITHUB_PAGE_HOSTS = IMAGE_HOSTS_BY_SITE["github"]
+GITHUB_API_HOSTS = frozenset({"api.github.com"})
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 html2fb2/0.1"
@@ -4108,6 +4112,64 @@ class _CrawlSession:
                 now = self._now()
         self._last_request[host] = now
 
+    @contextmanager
+    def _stream_with_redirects(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        allowed_hosts: frozenset[str] | None,
+        display_url: str,
+    ) -> Iterator[httpx.Response]:
+        current_url = url
+        redirects = 0
+        while True:
+            if not is_http_url(current_url):
+                raise FetchError(
+                    "Поддерживаются только корректные HTTP(S)-URL: "
+                    f"{_display_url(current_url)}"
+                )
+            host = (urlsplit(current_url).hostname or "").lower()
+            if allowed_hosts is not None and not _host_allowed(
+                host, allowed_hosts, allow_www=True
+            ):
+                if redirects == 0:
+                    raise _CrossHostRedirectError(
+                        f"Недопустимый хост {host or 'не указан'} для обхода: "
+                        f"{display_url}"
+                    )
+                raise _CrossHostRedirectError(
+                    f"Запрос {display_url} перенаправлен на неразрешённый "
+                    f"домен {host or 'не указан'}"
+                )
+            self._wait_for_host(current_url)
+            with self.client.stream(
+                "GET",
+                current_url,
+                headers=headers,
+                timeout=self.timeout,
+                follow_redirects=False,
+            ) as response:
+                status = response.status_code
+                if status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location or not location.strip():
+                        raise FetchError(
+                            f"Не удалось загрузить {display_url}: "
+                            "редирект без заголовка Location"
+                        )
+                    if redirects >= CRAWL_MAX_REDIRECTS:
+                        raise FetchError(
+                            f"Не удалось загрузить {display_url}: "
+                            "слишком много редиректов"
+                        )
+                    redirects += 1
+                    # fetch_text only issues GET, so 303 needs no method change.
+                    current_url = urljoin(current_url, location.strip())
+                    continue
+                yield response
+                return
+
     def fetch_text(
         self,
         url: str,
@@ -4117,46 +4179,18 @@ class _CrawlSession:
         allowed_hosts: frozenset[str] | None = None,
     ) -> tuple[str, str] | None:
         display_url = _display_url(url)
-        if not is_http_url(url):
-            raise FetchError(
-                "Поддерживаются только корректные HTTP(S)-URL: "
-                f"{display_url}"
-            )
-        if allowed_hosts is not None:
-            start_host = (urlsplit(url).hostname or "").lower()
-            if not _host_allowed(start_host, allowed_hosts, allow_www=True):
-                raise _CrossHostRedirectError(
-                    f"Недопустимый хост {start_host or 'не указан'} для обхода: "
-                    f"{display_url}"
-                )
-        self._wait_for_host(url)
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": accept,
             "Accept-Language": "ru,en;q=0.8",
         }
         try:
-            with self.client.stream(
-                "GET",
+            with self._stream_with_redirects(
                 url,
                 headers=headers,
-                timeout=self.timeout,
-                follow_redirects=True,
+                allowed_hosts=allowed_hosts,
+                display_url=display_url,
             ) as response:
-                if allowed_hosts is not None:
-                    checked_urls = [
-                        *(history.url for history in response.history),
-                        response.url,
-                    ]
-                    for checked_url in checked_urls:
-                        final_host = (checked_url.host or "").lower()
-                        if not _host_allowed(
-                            final_host, allowed_hosts, allow_www=True
-                        ):
-                            raise _CrossHostRedirectError(
-                                f"Запрос {display_url} перенаправлен на неразрешённый "
-                                f"домен {final_host or 'не указан'}"
-                            )
                 status = response.status_code
                 if status == 404 and optional:
                     return None
@@ -4214,6 +4248,65 @@ class _CrawlSession:
                 f"Не удалось загрузить {display_url}: получен пустой документ"
             )
         return text, final_url
+
+    def fetch_bytes(
+        self,
+        url: str,
+        *,
+        accept: str,
+        allowed_hosts: frozenset[str] | None,
+        max_bytes: int,
+    ) -> tuple[bytes, str]:
+        display_url = _display_url(url)
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": accept,
+            "Accept-Language": "ru,en;q=0.8",
+        }
+        try:
+            with self._stream_with_redirects(
+                url,
+                headers=headers,
+                allowed_hosts=allowed_hosts,
+                display_url=display_url,
+            ) as response:
+                status = response.status_code
+                if not (200 <= status < 300):
+                    reason = f" {response.reason_phrase}" if response.reason_phrase else ""
+                    raise FetchError(
+                        f"Не удалось загрузить {display_url}: сервер вернул "
+                        f"HTTP {status}{reason}"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                # API metadata has its own limit and is not counted in the
+                # HTML/Markdown crawl byte budget.
+                for chunk in response.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise FetchError(
+                            "Превышен лимит метаданных GitHub API "
+                            f"({max_bytes // (1024 * 1024)} MiB): {display_url}"
+                        )
+                    chunks.append(chunk)
+                return b"".join(chunks), _display_url(str(response.url))
+        except httpx.TimeoutException as exc:
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: превышен таймаут "
+                f"({self.timeout:g} с)"
+            ) from exc
+        except httpx.InvalidURL as exc:
+            raise FetchError(
+                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
+            ) from exc
+        except (UnicodeError, ValueError) as exc:
+            raise FetchError(
+                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: {_display_url(str(exc))}"
+            ) from exc
 
 
 def _resolve_repo_relative(path: str) -> str | None:
@@ -4305,27 +4398,30 @@ def _parse_github_doc_link(
         return None
     host = (parts.hostname or "").lower()
     segments = [unquote(segment) for segment in parts.path.split("/") if segment]
+    ref_parts = ref.split("/")
     path = ""
     if host in ("github.com", "www.github.com"):
-        if len(segments) < 5 or segments[2].lower() != "blob":
+        path_start = 3 + len(ref_parts)
+        if len(segments) <= path_start or segments[2].lower() != "blob":
             return None
         if (
             segments[0].casefold() != repo.owner.casefold()
             or segments[1].casefold() != repo.repo.casefold()
-            or segments[3] != ref
+            or segments[3:path_start] != ref_parts
         ):
             return None
-        path = "/".join(segments[4:])
+        path = "/".join(segments[path_start:])
     elif host == "raw.githubusercontent.com":
-        if len(segments) < 4:
+        path_start = 2 + len(ref_parts)
+        if len(segments) <= path_start:
             return None
         if (
             segments[0].casefold() != repo.owner.casefold()
             or segments[1].casefold() != repo.repo.casefold()
-            or segments[2] != ref
+            or segments[2:path_start] != ref_parts
         ):
             return None
-        path = "/".join(segments[3:])
+        path = "/".join(segments[path_start:])
     else:
         return None
     normalized = _resolve_repo_relative(path)
@@ -4386,26 +4482,135 @@ def _github_article(
     return extract_article(html, source_url, include_images=include_images)
 
 
+def _parse_github_readme_download_url(
+    download_url: str, repo: _GitHubRepo
+) -> tuple[str, str] | None:
+    try:
+        parts = urlsplit(download_url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    if (parts.hostname or "").lower() != "raw.githubusercontent.com":
+        return None
+    segments = [
+        unquote(segment) for segment in parts.path.split("/") if segment
+    ]
+    if len(segments) < 4:
+        return None
+    owner, repo_name, ref = segments[0], segments[1], segments[2]
+    if (
+        owner.casefold() != repo.owner.casefold()
+        or repo_name.casefold() != repo.repo.casefold()
+        or not ref
+    ):
+        return None
+    path = _resolve_repo_relative("/".join(segments[3:]))
+    if not path:
+        return None
+    return ref, path
+
+
+def _github_api_ref(metadata: dict[str, object]) -> str | None:
+    candidates: list[object] = [metadata.get("url")]
+    links = metadata.get("_links")
+    if isinstance(links, dict):
+        self_link = links.get("self")
+        if isinstance(self_link, dict):
+            candidates.append(self_link.get("href"))
+        else:
+            candidates.append(self_link)
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        try:
+            parts = urlsplit(candidate)
+        except ValueError:
+            continue
+        values = parse_qs(parts.query).get("ref")
+        if values and values[0]:
+            return values[0]
+    return None
+
+
+def _validate_github_api_path(value: object) -> str | None:
+    if not isinstance(value, str) or not value or value.startswith("/"):
+        return None
+    if "\\" in value:
+        return None
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if posixpath.normpath(value) != value:
+        return None
+    return value
+
+
 def _discover_github_readme(
     session: _CrawlSession, repo: _GitHubRepo
 ) -> tuple[str, str, str]:
-    names = ("README.md", "readme.md", "Readme.md", "README.markdown", "README.MD")
-    # Default branch detection is intentionally simple: try main, then master.
-    for name in names:
-        for ref in ("main", "master"):
-            doc = _GitHubDoc(repo=repo, ref=ref, path=name)
-            result = session.fetch_text(
-                doc.raw_url,
-                accept="text/markdown,text/plain;q=0.9,*/*;q=0.5",
-                optional=True,
-                allowed_hosts=GITHUB_PAGE_HOSTS,
+    accept = "text/markdown,text/plain;q=0.9,*/*;q=0.5"
+    # Fast path keeps the common case at one or two raw requests.
+    for ref in ("main", "master"):
+        doc = _GitHubDoc(repo=repo, ref=ref, path="README.md")
+        result = session.fetch_text(
+            doc.raw_url,
+            accept=accept,
+            optional=True,
+            allowed_hosts=GITHUB_PAGE_HOSTS,
+        )
+        if result is not None:
+            return ref, "README.md", result[0]
+    absence = f"Не удалось найти README.md в репозитории {repo.slug}"
+    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.repo}/readme"
+    try:
+        metadata_raw, _ = session.fetch_bytes(
+            api_url,
+            accept="application/vnd.github+json",
+            allowed_hosts=GITHUB_API_HOSTS,
+            max_bytes=GITHUB_API_MAX_METADATA_BYTES,
+        )
+    except _CrossHostRedirectError:
+        raise
+    except FetchError as exc:
+        raise FetchError(f"{absence}: {exc}") from exc
+    try:
+        metadata = json.loads(metadata_raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise FetchError(f"{absence}: GitHub API вернул некорректный JSON") from exc
+    if not isinstance(metadata, dict):
+        raise FetchError(f"{absence}: GitHub API вернул некорректные метаданные")
+    download_url = metadata.get("download_url")
+    if not isinstance(download_url, str) or not download_url:
+        raise FetchError(f"{absence}: GitHub API не вернул download_url")
+    parsed = _parse_github_readme_download_url(download_url, repo)
+    if parsed is None:
+        raise FetchError(
+            f"{absence}: GitHub API вернул некорректный download_url "
+            f"{_display_url(download_url)}"
+        )
+    raw_path = metadata.get("path")
+    metadata_path: str | None = None
+    if raw_path is not None:
+        metadata_path = _validate_github_api_path(raw_path)
+        if metadata_path is None:
+            raise FetchError(
+                f"{absence}: GitHub API вернул некорректный path "
+                f"{raw_path!r}"
             )
-            if result is not None:
-                return ref, name, result[0]
-    raise FetchError(
-        f"Не удалось найти README.md в репозитории {repo.slug} "
-        "(проверены ветки main и master)"
+    metadata_ref = _github_api_ref(metadata)
+    if metadata_ref is not None and metadata_path is not None:
+        ref, path = metadata_ref, metadata_path
+    else:
+        ref, path = parsed
+    doc = _GitHubDoc(repo=repo, ref=ref, path=path)
+    result = session.fetch_text(
+        doc.raw_url,
+        accept=accept,
+        allowed_hosts=GITHUB_PAGE_HOSTS,
     )
+    assert result is not None
+    return ref, path, result[0]
 
 
 def _unavailable_article(
@@ -4932,22 +5137,9 @@ def _process_image_blocks(
                 )
             result.append(replace(block, items=items))
         elif isinstance(block, TableBlock):
-            rows: list[TableRow] = []
-            for row in block.rows:
-                rows.append(
-                    TableRow(
-                        cells=[
-                            replace(
-                                cell,
-                                inlines=_process_image_inlines(
-                                    cell.inlines, ctx
-                                ),
-                            )
-                            for cell in row.cells
-                        ]
-                    )
-                )
-            result.append(replace(block, rows=rows))
+            # Tables render as ASCII text; images keep alt/caption text only,
+            # so no binary needs to be downloaded for them.
+            result.append(block)
         else:
             result.append(block)
     return result
