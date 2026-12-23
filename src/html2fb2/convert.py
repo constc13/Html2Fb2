@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -1498,7 +1498,7 @@ def _lstrip_link_ws(text: str) -> str:
     return text.lstrip(_LINK_BOUNDARY_WS)
 
 
-def _contains_removed_link(nodes: list[Inline | _RemovedLink]) -> bool:
+def _contains_removed_link(nodes: Sequence[Inline | _RemovedLink]) -> bool:
     for node in nodes:
         if node is _REMOVED_LINK:
             return True
@@ -1518,7 +1518,7 @@ def _is_orphan_link_tail(text: str) -> bool:
 
 
 def _cleanup_orphan_punctuation(
-    nodes: list[Inline | _RemovedLink],
+    nodes: Sequence[Inline | _RemovedLink],
 ) -> list[Inline]:
     """Drop punctuation left dangling around removed chapter links.
 
@@ -1599,6 +1599,19 @@ def _cleanup_orphan_punctuation(
                 continue
             break
         if (
+            prev_text
+            and prev_text[-1] in _ORPHAN_BRACKET_PAIRS
+            and next_text.startswith((",", ";"))
+        ):
+            tail = _lstrip_link_ws(next_text[1:])
+            if tail and not _is_orphan_link_tail(tail):
+                opener_text = prev_text[:-1]
+                if opener_text and not opener_text[-1].isspace():
+                    opener_text += " "
+                prev_text = opener_text
+                next_text = tail
+                changed = True
+        elif (
             prev_text
             and prev_text[-1] in _ORPHAN_BRACKET_PAIRS
             and _is_orphan_link_tail(next_text)

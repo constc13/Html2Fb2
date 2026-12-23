@@ -52,15 +52,62 @@ def load_fixture(name: str) -> str:
 
 def insert_after_nav_list(html: str, snippet: str) -> str:
     """Insert *snippet* right after the parts table of contents."""
-    for match in re.finditer(r"<ul>.*?</ul>", html, flags=re.DOTALL):
-        block = match.group(0)
+    tokens = list(re.finditer(r"<(/?)ul\b[^>]*>", html, flags=re.IGNORECASE))
+    index = 0
+    while index < len(tokens):
+        start = tokens[index]
+        if start.group(1):
+            index += 1
+            continue
+        depth = 0
+        end: int | None = None
+        for cursor in range(index, len(tokens)):
+            token = tokens[cursor]
+            if token.group(1):
+                depth -= 1
+                if depth == 0:
+                    end = token.end()
+                    index = cursor + 1
+                    break
+            else:
+                depth += 1
+        if end is None:
+            break
+        block = html[start.start() : end]
         if all(
             f"/blog/{article_id}/" in block
             or f"/articles/{article_id}/" in block
             for article_id in PART_FILES
         ):
-            return f"{html[: match.end()]}\n{snippet}{html[match.end():]}"
+            return f"{html[:end]}\n{snippet}{html[end:]}"
     raise AssertionError("parts navigation list not found in fixture")
+
+
+def test_insert_after_nav_list_handles_class_and_nested_lists() -> None:
+    html = load_fixture("habr_part1.html")
+    snippet = "<p>Вставленный после оглавления фрагмент</p>"
+
+    classed = html.replace('          <ul>\n', '          <ul class="parts">\n', 1)
+    classed_expected = classed.replace(
+        "          </ul><br/>\n",
+        f"          </ul>\n{snippet}<br/>\n",
+        1,
+    )
+    assert insert_after_nav_list(classed, snippet) == classed_expected
+
+    nested = html.replace(
+        "          </ul><br/>\n",
+        "            <li>Вложенный список<ul>"
+        '<li><a href="https://example.org/nested">Вложенная ссылка</a></li>'
+        "</ul></li>\n          </ul><br/>\n",
+        1,
+    )
+    nested_expected = nested.replace(
+        "          </ul><br/>\n",
+        f"          </ul>\n{snippet}<br/>\n",
+        1,
+    )
+    assert insert_after_nav_list(nested, snippet) == nested_expected
 
 
 def parse_fb2(xml: str) -> etree._Element:
@@ -1233,6 +1280,72 @@ def test_habr_repeated_nav_list_keeps_opener_and_word_before_removed_link() -> N
     assert "B word" not in chapter3_text
     assert "A (word ," not in chapter3_text
     assert "B (word ," not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_cleans_tail_separator_after_removed_links() -> None:
+    # Если скобка обрамляла только удалённые ссылки, она исчезает вместе с
+    # остаточным разделителем, а выжившие слова разделяются пробелом.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>А ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>, В</li>\n"
+        "            <li>Б ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>) В</li>\n"
+        "            <li>Г ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>, </li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "А В" in chapter3_text
+    assert "Б В" in chapter3_text
+    assert "Г" in chapter3_text
+    for artifact in ("А (", "Б (", "Г (", "(,", ", В", "( В"):
+        assert artifact not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_keeps_word_before_tail_separator() -> None:
+    # Выжившее слово внутри скобки сохраняет и скобку, и слово, даже если
+    # после удалённых ссылок остался хвостовой разделитель.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>А (word "
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>, </li>\n"
+        "            <li>Б (word "
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "А (word" in chapter3_text
+    assert "Б (word" in chapter3_text
+    for artifact in ("А word", "Б word", "(word ,", "(word,"):
+        assert artifact not in chapter3_text
     assert "Уникальный текст третьей части." in chapter3_text
 
 
