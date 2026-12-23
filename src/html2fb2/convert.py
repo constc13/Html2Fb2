@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -344,7 +345,26 @@ class ListBlock:
     items: list[ListItem]
 
 
-Block = Paragraph | Subtitle | SectionHeading | CodeBlock | ListBlock
+@dataclass(slots=True)
+class TableCell:
+    header: bool
+    inlines: list[Inline]
+    colspan: int = 1
+    rowspan: int = 1
+    align: str | None = None
+
+
+@dataclass(slots=True)
+class TableRow:
+    cells: list[TableCell]
+
+
+@dataclass(slots=True)
+class TableBlock:
+    rows: list[TableRow]
+
+
+Block = Paragraph | Subtitle | SectionHeading | CodeBlock | ListBlock | TableBlock
 
 
 @dataclass(slots=True)
@@ -791,21 +811,35 @@ def _extract_list(tag: Tag, *, base_url: str) -> ListBlock:
     return ListBlock(ordered=ordered, start=start, items=result_items)
 
 
-def _extract_table_blocks(table: Tag, *, base_url: str) -> list[Block]:
-    blocks: list[Block] = []
+def _int_attr(tag: Tag, name: str) -> int:
+    try:
+        value = int(str(tag.get(name, "1")).strip())
+    except ValueError:
+        return 1
+    return value if value > 0 else 1
+
+
+def _extract_table(table: Tag, *, base_url: str) -> TableBlock | None:
+    rows: list[TableRow] = []
     for row in table.find_all("tr"):
-        cells = row.find_all(["th", "td"], recursive=False)
-        if not cells:
-            continue
-        inlines: list[Inline] = []
-        for index, cell in enumerate(cells):
-            if index:
-                _append_text(inlines, " | ")
-            inlines.extend(_extract_inlines(cell, base_url=base_url, allow_links=True))
-        normalized = _normalize_inlines(inlines)
-        if normalized:
-            blocks.append(Paragraph(normalized))
-    return blocks
+        cells: list[TableCell] = []
+        for cell in row.find_all(["th", "td"], recursive=False):
+            inlines = _normalize_inlines(
+                _extract_inlines(cell, base_url=base_url, allow_links=True)
+            )
+            align = (cell.get("align") or "").strip().lower()
+            cells.append(
+                TableCell(
+                    header=(cell.name or "").lower() == "th",
+                    inlines=inlines,
+                    colspan=_int_attr(cell, "colspan"),
+                    rowspan=_int_attr(cell, "rowspan"),
+                    align=align if align in ("left", "right", "center") else None,
+                )
+            )
+        if any(cell.inlines for cell in cells):
+            rows.append(TableRow(cells))
+    return TableBlock(rows) if rows else None
 
 
 def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
@@ -880,7 +914,9 @@ def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
             continue
         if name == "table":
             flush_inline()
-            blocks.extend(_extract_table_blocks(child, base_url=base_url))
+            table_block = _extract_table(child, base_url=base_url)
+            if table_block is not None:
+                blocks.append(table_block)
             continue
         if name == "blockquote":
             flush_inline()
@@ -1373,6 +1409,199 @@ def _render_list(parent: etree._Element, block: ListBlock, depth: int) -> None:
             _render_list(parent, child, depth + 1)
 
 
+def _inline_plain_text(inlines: list[Inline]) -> str:
+    parts: list[str] = []
+    for node in inlines:
+        if isinstance(node, Text):
+            parts.append(node.text)
+        elif isinstance(node, _INLINE_WRAPPERS):
+            parts.append(_inline_plain_text(node.children))
+    return _normalize_space("".join(parts))
+
+
+def _text_width(text: str) -> int:
+    return sum(
+        2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        for char in text
+    )
+
+
+_TABLE_PAD_CHAR = "\u00b7"
+
+
+def _pad_text(text: str, width: int) -> str:
+    padding = max(0, width - _text_width(text))
+    return text + _TABLE_PAD_CHAR * padding
+
+
+TABLE_MAX_WIDTH = 92
+_TABLE_SEPARATOR = " | "
+_TABLE_SEP_WIDTH = len(_TABLE_SEPARATOR)
+
+
+def _take_width_prefix(word: str, width: int) -> tuple[str, str]:
+    prefix = ""
+    for index, char in enumerate(word):
+        if prefix and _text_width(prefix + char) > width:
+            return prefix, word[index:]
+        prefix += char
+    return prefix, ""
+
+
+def _wrap_text(text: str, width: int) -> list[str]:
+    word_text = _normalize_space(text)
+    if not word_text:
+        return [""]
+    width = max(1, width)
+    lines: list[str] = []
+    current = ""
+    for original_word in word_text.split():
+        pending = original_word
+        while _text_width(pending) > width:
+            chunk, pending = _take_width_prefix(pending, width)
+            if current:
+                lines.append(current)
+                current = ""
+            lines.append(chunk)
+        if not pending:
+            continue
+        if not current:
+            current = pending
+        elif _text_width(current + " " + pending) <= width:
+            current = current + " " + pending
+        else:
+            lines.append(current)
+            current = pending
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def _table_lines(block: TableBlock) -> list[str]:
+    # Lay cells on a grid so rowspan/colspan keep the text columns aligned.
+    cells_by_position: dict[tuple[int, int], TableCell] = {}
+    occupied: set[tuple[int, int]] = set()
+    max_row = -1
+    column_count = 0
+
+    for row_index, row in enumerate(block.rows):
+        max_row = max(max_row, row_index)
+        col = 0
+        for cell in row.cells:
+            while (row_index, col) in occupied:
+                col += 1
+            cells_by_position[(row_index, col)] = cell
+            for row_offset in range(cell.rowspan):
+                target_row = row_index + row_offset
+                max_row = max(max_row, target_row)
+                for col_offset in range(cell.colspan):
+                    target_col = col + col_offset
+                    column_count = max(column_count, target_col + 1)
+                    if row_offset == 0 and col_offset == 0:
+                        continue
+                    occupied.add((target_row, target_col))
+            col += cell.colspan
+            column_count = max(column_count, col)
+
+    if column_count == 0:
+        return []
+
+    cell_texts = {
+        position: _inline_plain_text(cell.inlines)
+        for position, cell in cells_by_position.items()
+    }
+    natural = [1] * column_count
+    minimum = [1] * column_count
+    for (row_index, col), cell in cells_by_position.items():
+        if cell.colspan != 1:
+            continue
+        text = cell_texts[(row_index, col)]
+        natural[col] = max(natural[col], _text_width(text))
+        minimum[col] = max(
+            minimum[col],
+            max((_text_width(word) for word in text.split()), default=1),
+        )
+
+    separator_width = _TABLE_SEP_WIDTH * (column_count - 1)
+    available = max(column_count, TABLE_MAX_WIDTH - separator_width)
+    if sum(natural) <= available:
+        widths = natural[:]
+    else:
+        widths = minimum[:]
+        while sum(widths) > available:
+            widest = max(range(column_count), key=lambda index: widths[index])
+            if widths[widest] <= 1:
+                break
+            widths[widest] -= 1
+        remaining = max(0, available - sum(widths))
+        while remaining:
+            candidates = [
+                index
+                for index in range(column_count)
+                if widths[index] < natural[index]
+            ]
+            if not candidates:
+                break
+            chosen = max(
+                candidates,
+                key=lambda index: (natural[index] - widths[index], -index),
+            )
+            widths[chosen] += 1
+            remaining -= 1
+
+    # Make sure a spanning header/content fits into its columns.
+    for (row_index, col), cell in cells_by_position.items():
+        if cell.colspan <= 1:
+            continue
+        span = min(cell.colspan, column_count - col)
+        span_width = sum(widths[col : col + span]) + _TABLE_SEP_WIDTH * (span - 1)
+        deficit = _text_width(cell_texts[(row_index, col)]) - span_width
+        if deficit > 0:
+            extra, remainder = divmod(deficit, span)
+            for offset in range(span):
+                widths[col + offset] += extra
+            for offset in range(remainder):
+                widths[col + offset] += 1
+
+    lines: list[str] = []
+    for row_index in range(max_row + 1):
+        segments: list[tuple[list[str], int]] = []
+        col = 0
+        while col < column_count:
+            cell = cells_by_position.get((row_index, col))
+            if cell is None:
+                segments.append(([""], widths[col]))
+                col += 1
+                continue
+            span = min(cell.colspan, column_count - col)
+            span_width = sum(widths[col : col + span]) + _TABLE_SEP_WIDTH * (span - 1)
+            segments.append(
+                (_wrap_text(cell_texts[(row_index, col)], span_width), span_width)
+            )
+            col += span
+
+        row_height = max(len(cell_lines) for cell_lines, _ in segments)
+        for line_index in range(row_height):
+            parts: list[str] = []
+            for index, (cell_lines, segment_width) in enumerate(segments):
+                text = cell_lines[line_index] if line_index < len(cell_lines) else ""
+                # Keep the last column unpadded so no trailing filler appears.
+                parts.append(
+                    _pad_text(text, segment_width)
+                    if index < len(segments) - 1
+                    else text
+                )
+            lines.append(_TABLE_SEPARATOR.join(parts).rstrip())
+        if row_index == 0 and any(
+            cells_by_position[(row_index, col)].header
+            for col in range(column_count)
+            if (row_index, col) in cells_by_position
+        ):
+            lines.append("-+-".join("-" * width for width in widths))
+
+    return lines
+
+
 def _render_block(parent: etree._Element, block: Block) -> None:
     if isinstance(block, Paragraph):
         paragraph = etree.SubElement(parent, _qn("p"))
@@ -1386,6 +1615,11 @@ def _render_block(parent: etree._Element, block: Block) -> None:
         code.text = block.text
     elif isinstance(block, ListBlock):
         _render_list(parent, block, 0)
+    elif isinstance(block, TableBlock):
+        for line in _table_lines(block):
+            paragraph = etree.SubElement(parent, _qn("p"))
+            code = etree.SubElement(paragraph, _qn("code"))
+            code.text = line
 
 
 _INDENT_ELEMENTS = {

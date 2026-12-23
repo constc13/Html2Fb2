@@ -11,6 +11,7 @@ from lxml import etree
 from html2fb2.convert import (
     FB2_NS,
     NEUTRAL_AUTHOR,
+    TABLE_MAX_WIDTH,
     XLINK_NS,
     ExtractionError,
     extract_article,
@@ -580,12 +581,15 @@ def test_semantic_article_structure_and_inline_markup(semantic_xml: str, semanti
     )
     assert len(blockquote_paragraph) == 1
     assert blockquote_paragraph[0].find("fb:emphasis", namespaces=NS).text == "курсивом"
-    table_paragraphs = [
-        "".join(element.itertext())
-        for element in second_section.xpath("./fb:p", namespaces=NS)
+    table_code_lines = second_section.xpath(
+        "./fb:p/fb:code/text()", namespaces=NS
+    )
+    assert table_code_lines == [
+        'def deploy():\n    print("go")',
+        "Шаг\u00b7\u00b7\u00b7 | Время",
+        "-------+------",
+        "Сборка | 5 мин",
     ]
-    assert "Шаг | Время" in table_paragraphs
-    assert "Сборка | 5 мин" in table_paragraphs
 
 
 def test_semantic_article_excludes_site_chrome(semantic_xml: str, semantic_root) -> None:
@@ -779,3 +783,81 @@ def test_tilda_fallback_uses_only_content_records() -> None:
     assert article.published == date(2026, 12, 14)
     assert len(article.blocks) == 1
     assert article.blocks[0].inlines[0].text == "Это статья."
+
+
+def test_table_spans_and_alignment_render_as_aligned_code_rows() -> None:
+    html = (
+        "<html><head><title>Table</title></head><body><article><h1>Table</h1>"
+        "<table>"
+        "<tr><th align='center' colspan='2'>Indicator</th><th>Value</th></tr>"
+        "<tr><td rowspan='2'>A</td><td>1</td><td>2</td></tr>"
+        "<tr><td>3</td><td>4</td></tr>"
+        "</table>"
+        "<p>After table.</p></article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/table")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert root.xpath("//fb:table", namespaces=NS) == []
+    table_lines = root.xpath("//fb:p/fb:code/text()", namespaces=NS)
+    assert table_lines == [
+        "Indicator | Value",
+        "----+-----+------",
+        "A\u00b7\u00b7 | 1\u00b7\u00b7 | 2",
+        "\u00b7\u00b7\u00b7 | 3\u00b7\u00b7 | 4",
+    ]
+    assert "After table." in "".join(root.xpath("./fb:body//text()", namespaces=NS))
+
+
+def test_wide_table_wraps_cells_to_page_width() -> None:
+    html = (
+        "<html><head><title>Table</title></head><body><article><h1>Table</h1>"
+        "<table>"
+        "<tr><th>Показатель</th><th>Без автодополнения</th>"
+        "<th>С автодополнением</th><th>Улучшение</th></tr>"
+        "<tr><td>Количество синтаксических ошибок</td><td>~10 на 100 строк</td>"
+        "<td>~3-5 на 100 строк</td><td>-50-70%</td></tr>"
+        "<tr><td>Время на поиск документации</td><td>~15% рабочего времени</td>"
+        "<td>~5% рабочего времени</td><td>-67%</td></tr>"
+        "<tr><td>Очень длинное описание показателя</td>"
+        "<td>Значение с большим количеством слов</td>"
+        "<td>Ещё одно длинное значение</td><td>Результат</td></tr>"
+        "</table></article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/table")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    lines = root.xpath("//fb:p/fb:code/text()", namespaces=NS)
+    assert lines
+    assert max(len(line) for line in lines) <= TABLE_MAX_WIDTH
+    flattened = " ".join(
+        " ".join(line.replace("\u00b7", " ").split()) for line in lines
+    )
+    for fragment in (
+        "Показатель",
+        "Без",
+        "автодополнения",
+        "автодополнением",
+        "Улучшение",
+        "Количество",
+        "синтаксических",
+        "ошибок",
+        "~10",
+        "~3-5",
+        "-50-70%",
+        "Время",
+        "документации",
+        "~15%",
+        "~5%",
+        "-67%",
+        "Очень",
+        "длинное",
+        "описание",
+        "показателя",
+        "количеством",
+        "Результат",
+    ):
+        assert fragment in flattened
+    assert len(lines) > 6
