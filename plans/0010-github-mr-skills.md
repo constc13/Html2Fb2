@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2 (скиллы глобальные: `C:\Users\Const\.config\opencode\skills`)
 - **Дата:** 2026-12-23
-- **Статус:** todo
+- **Статус:** done
 - **Основание:** запрос пользователя; текущие `mr`/`mr-full` заточены под GitLab
   (`gitlab-mcp`, `merge_when_checks_pass`, `diff_head_sha`)
 
@@ -64,4 +64,16 @@ GitLab-терминов и отдельной GitLab-ветки.
 
 ## Результат
 
-Ожидает выполнения.
+- `mr/SKILL.md` и `mr-full/SKILL.md` переписаны под строго GitHub-процесс (`gh pr`,
+  `gh repo`, `gh api`); GitLab-терминов и команд не осталось.
+- `mr-full/references/gitlab-variant.md` и пустой каталог `references/` удалены;
+  backup — `skills_backup_20261223_134724`.
+- Проверки: поиск GitLab-терминов пуст, `uv run pytest -q` — 150 passed,
+  `git diff --check` чист; `gh`-флаги (`--auto`, `--delete-branch`, `--watch`) и
+  JSON-поля `gh pr view` проверены на реальном CLI, guard'ы self-approval и
+  head SHA присутствуют.
+- Sparring: Coder `opencode-go/deepseek-v4.1-flash` (2 итерации), Reviewer
+  `opencode-go/minimax-m3.1-flash` → `ACCEPT` (8 minor, не блокируют).
+- Поведенческий прогон сценариев как живой прогон не выполнялся: скилл — это
+  инструкции, а не исполняемый код; перечисленные выше статические проверки и
+  ревью покрывают его содержание.
