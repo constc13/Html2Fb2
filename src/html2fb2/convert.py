@@ -1306,14 +1306,14 @@ def _extract_habr_chapter_links(
         href = str(anchor.get("href") or "").strip()
         if not href:
             continue
-        label = _parse_part_label(_element_text(anchor))
-        if label is None:
-            continue
         resolved = _resolve_link(href, base_url)
         if resolved is None:
             continue
         ref = _parse_habr_article_url(resolved)
         if ref is None:
+            continue
+        label = _parse_part_label(_element_text(anchor))
+        if label is None:
             continue
         part, title = label
         candidates.append(
@@ -1470,15 +1470,15 @@ def _link_chapter_part(
     Habr article registered as chapter N. Other links (mirrors, foreign
     blogs, external sites) are never localized, so no dangling anchors.
     """
+    ref = _parse_habr_article_url(link.href)
+    if ref is None:
+        return None
     label = _parse_part_label(_inline_plain_text(link.children))
     if label is None:
         return None
     part = label[0]
     key = chapter_keys.get(part)
     if key is None:
-        return None
-    ref = _parse_habr_article_url(link.href)
-    if ref is None:
         return None
     if _article_key(ref.blog, ref.article_id) != key:
         return None

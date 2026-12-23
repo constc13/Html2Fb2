@@ -39,10 +39,12 @@ def extract_fb2_from_zip(zip_path, target_dir=None):
             out_path = os.path.join(target_dir, filename)
             base, ext = os.path.splitext(out_path)
             n = 1
-            while out_path in used_paths:
+            # Key occupancy case-insensitively (Windows treats Book.fb2 and
+            # book.fb2 as the same file) while keeping original names in output.
+            while os.path.normcase(out_path) in used_paths:
                 out_path = f"{base}_{n}{ext}"
                 n += 1
-            used_paths.add(out_path)
+            used_paths.add(os.path.normcase(out_path))
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             with zf.open(name) as src, open(out_path, "wb") as dst:
                 dst.write(src.read())
