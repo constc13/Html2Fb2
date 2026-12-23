@@ -1,6 +1,1595 @@
 """HTML → FB2 conversion."""
 
+from __future__ import annotations
 
-def html_to_fb2(source: str) -> str:
-    """Convert an article at *source* (URL or local path) into FB2 XML."""
-    raise NotImplementedError("HTML → FB2 conversion is not implemented yet")
+import hashlib
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from urllib.parse import SplitResult, unquote, urljoin, urlsplit
+
+import httpx
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from lxml import etree
+
+from html2fb2 import __version__
+
+FB2_NS = "http://www.gribuser.ru/xml/fictionbook/2.0"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+
+NEUTRAL_AUTHOR = "Аноним"
+DEFAULT_GENRE = "comp_programming"
+DEFAULT_LANG = "ru"
+DEFAULT_TIMEOUT = 30.0
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 html2fb2/0.1"
+)
+
+RU_MONTHS = {
+    "января": 1,
+    "февраля": 2,
+    "марта": 3,
+    "апреля": 4,
+    "мая": 5,
+    "июня": 6,
+    "июля": 7,
+    "августа": 8,
+    "сентября": 9,
+    "октября": 10,
+    "ноября": 11,
+    "декабря": 12,
+}
+RU_MONTH_NAMES = {number: name for name, number in RU_MONTHS.items()}
+
+
+class ConversionError(Exception):
+    """Base error for all conversion failures."""
+
+
+class SourceError(ConversionError):
+    """The source (.url file, path, or URL) is invalid."""
+
+
+class FetchError(ConversionError):
+    """The remote page could not be downloaded."""
+
+
+class ExtractionError(ConversionError):
+    """The article content could not be extracted from HTML."""
+
+
+class OutputError(ConversionError):
+    """The FB2 file could not be written."""
+
+
+# ---------------------------------------------------------------------------
+# Source loading
+
+
+def _split_http_url(value: str) -> SplitResult | None:
+    """Return parsed URL parts for a valid HTTP(S) URL, or None if invalid."""
+    value = value.strip()
+    if not value or any(
+        char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value
+    ):
+        return None
+    try:
+        parts = urlsplit(value)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return None
+    if not hostname:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    try:
+        hostname.encode("idna")
+        httpx.URL(value).host
+    except (UnicodeError, ValueError, httpx.InvalidURL):
+        return None
+    return parts
+
+
+def is_http_url(value: str) -> bool:
+    """Return True if *value* is a valid absolute HTTP(S) URL."""
+    return _split_http_url(value) is not None
+
+
+def _decode_url_bytes(raw: bytes) -> str:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp1251")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def read_url_file(path: str | Path) -> str:
+    """Read the target URL from a Windows InternetShortcut (.url) file."""
+    file_path = Path(path)
+    if not file_path.exists():
+        raise SourceError(f"Файл .url не найден: {file_path}")
+    if not file_path.is_file():
+        raise SourceError(f"Ожидался файл .url, но путь не является файлом: {file_path}")
+    try:
+        text = _decode_url_bytes(file_path.read_bytes())
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SourceError(f"Не удалось прочитать файл {file_path}: {exc}") from exc
+
+    section: str | None = None
+    has_shortcut_section = False
+    url_value: str | None = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line[0] in ";#":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            if section == "internetshortcut":
+                has_shortcut_section = True
+            continue
+        if section == "internetshortcut" and "=" in line:
+            key, value = line.split("=", 1)
+            if key.strip().lower() == "url":
+                url_value = value.strip()
+
+    if not has_shortcut_section:
+        raise SourceError(f"В файле {file_path} нет секции [InternetShortcut]")
+    if not url_value:
+        raise SourceError(f"В файле {file_path} не указан URL в секции [InternetShortcut]")
+    if _split_http_url(url_value) is None:
+        scheme = ""
+        try:
+            scheme = urlsplit(url_value).scheme.lower()
+        except ValueError:
+            pass
+        if scheme and scheme not in ("http", "https"):
+            raise SourceError(
+                f"В файле {file_path} указан неподдерживаемый URL (нужен http или https): {url_value}"
+            )
+        raise SourceError(f"В файле {file_path} указан некорректный URL: {url_value}")
+    return url_value
+
+
+def fetch_html(
+    url: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    client: httpx.Client | None = None,
+) -> str:
+    """Download an HTML page with timeout and HTTP status checks."""
+    if _split_http_url(url) is None:
+        raise SourceError(
+            f"Поддерживаются только корректные HTTP(S)-URL с валидным хостом и портом: {url}"
+        )
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ru,en;q=0.8",
+    }
+
+    def request(http_client: httpx.Client) -> str:
+        try:
+            response = http_client.get(
+                url,
+                headers=headers,
+                timeout=timeout,
+                follow_redirects=True,
+            )
+        except httpx.TimeoutException as exc:
+            raise FetchError(
+                f"Не удалось загрузить {url}: превышен таймаут ({timeout:g} с)"
+            ) from exc
+        except httpx.InvalidURL as exc:
+            raise FetchError(f"Некорректный URL {url}: {exc}") from exc
+        except (UnicodeError, ValueError) as exc:
+            raise FetchError(f"Некорректный URL {url}: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise FetchError(f"Не удалось загрузить {url}: {exc}") from exc
+
+        if not (200 <= response.status_code < 300):
+            reason = f" {response.reason_phrase}" if response.reason_phrase else ""
+            raise FetchError(
+                f"Не удалось загрузить {url}: сервер вернул HTTP {response.status_code}{reason}"
+            )
+        text = response.text
+        if not text.strip():
+            raise FetchError(f"Не удалось загрузить {url}: получен пустой HTML")
+        return text
+
+    if client is not None:
+        return request(client)
+    with httpx.Client(follow_redirects=True, timeout=timeout) as http_client:
+        return request(http_client)
+
+
+def _load_source_html(
+    source: str,
+    *,
+    timeout: float,
+    client: httpx.Client | None,
+) -> tuple[str, str]:
+    """Return (html, source_url) for a URL, .url file, or local HTML file."""
+    raw_source = source.strip()
+    if not raw_source:
+        raise SourceError("Не указан источник: ожидается .url-файл или HTTP(S)-URL")
+
+    if "://" in raw_source and not re.match(r"^[A-Za-z]:[\\/]", raw_source):
+        if not is_http_url(raw_source):
+            raise SourceError(
+                "Поддерживаются только корректные HTTP(S)-URL с валидным хостом и портом: "
+                f"{raw_source}"
+            )
+        return fetch_html(raw_source, timeout=timeout, client=client), raw_source
+
+    path = Path(raw_source)
+    suffix = path.suffix.lower()
+    if path.exists():
+        if not path.is_file():
+            raise SourceError(f"Источник не является файлом: {path}")
+        if suffix == ".url":
+            url = read_url_file(path)
+            return fetch_html(url, timeout=timeout, client=client), url
+        if suffix in (".html", ".htm"):
+            try:
+                html = path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise SourceError(f"Не удалось прочитать HTML-файл {path}: {exc}") from exc
+            return html, path.resolve().as_uri()
+        raise SourceError(
+            f"Неподдерживаемый источник {path}: ожидается .url-файл, HTML-файл или HTTP(S)-URL"
+        )
+
+    if suffix == ".url" or "/" in raw_source or "\\" in raw_source or re.match(r"^[A-Za-z]:", raw_source):
+        raise SourceError(f"Файл не найден: {path}")
+    raise SourceError(
+        f"Некорректный источник {raw_source!r}: ожидается путь к .url-файлу или HTTP(S)-URL"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Extracted article model
+
+
+@dataclass(slots=True)
+class Text:
+    text: str
+
+
+@dataclass(slots=True)
+class Strong:
+    children: list[Inline]
+
+
+@dataclass(slots=True)
+class Emphasis:
+    children: list[Inline]
+
+
+@dataclass(slots=True)
+class Strike:
+    children: list[Inline]
+
+
+@dataclass(slots=True)
+class InlineCode:
+    children: list[Inline]
+
+
+@dataclass(slots=True)
+class Link:
+    href: str
+    children: list[Inline]
+
+
+@dataclass(slots=True)
+class Sub:
+    children: list[Inline]
+
+
+@dataclass(slots=True)
+class Sup:
+    children: list[Inline]
+
+
+Inline = Text | Strong | Emphasis | Strike | InlineCode | Link | Sub | Sup
+_INLINE_WRAPPERS = (Strong, Emphasis, Strike, InlineCode, Link, Sub, Sup)
+
+
+@dataclass(slots=True)
+class Paragraph:
+    inlines: list[Inline]
+
+
+@dataclass(slots=True)
+class Subtitle:
+    inlines: list[Inline]
+
+
+@dataclass(slots=True)
+class SectionHeading:
+    text: str
+
+
+@dataclass(slots=True)
+class CodeBlock:
+    text: str
+
+
+@dataclass(slots=True)
+class ListItem:
+    inlines: list[Inline]
+    children: list[ListBlock] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ListBlock:
+    ordered: bool
+    start: int
+    items: list[ListItem]
+
+
+Block = Paragraph | Subtitle | SectionHeading | CodeBlock | ListBlock
+
+
+@dataclass(slots=True)
+class Article:
+    title: str
+    author: str
+    published: date | None
+    published_text: str
+    lang: str
+    genre: str
+    source_url: str
+    annotation: str | None
+    blocks: list[Block]
+
+
+# ---------------------------------------------------------------------------
+# Date and text helpers
+
+
+_RU_DATE_RE = re.compile(
+    r"(\d{1,2})\s+(" + "|".join(RU_MONTHS) + r")\s+(\d{4})",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_DOT_DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
+
+
+def _parse_date_text(text: str) -> date | None:
+    if not text:
+        return None
+    match = _ISO_DATE_RE.search(text)
+    if match:
+        try:
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            pass
+    match = _RU_DATE_RE.search(text)
+    if match:
+        try:
+            return date(
+                int(match.group(3)),
+                RU_MONTHS[match.group(2).lower()],
+                int(match.group(1)),
+            )
+        except ValueError:
+            pass
+    match = _DOT_DATE_RE.search(text)
+    if match:
+        try:
+            return date(int(match.group(3)), int(match.group(2)), int(match.group(1)))
+        except ValueError:
+            pass
+    return None
+
+
+def _russian_date_text(value: date) -> str:
+    return f"{value.day} {RU_MONTH_NAMES[value.month]} {value.year}"
+
+
+def _normalize_space(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _element_text(element: Tag | BeautifulSoup) -> str:
+    parts: list[str] = []
+    for string in element.find_all(string=True):
+        if isinstance(string, Comment):
+            continue
+        parts.append(str(string))
+    return _normalize_space("".join(parts))
+
+
+def _element_raw_text(element: Tag) -> str:
+    parts: list[str] = []
+    for string in element.find_all(string=True):
+        if isinstance(string, Comment):
+            continue
+        parts.append(str(string))
+    return "".join(parts)
+
+
+def _normalize_author(name: str) -> str:
+    name = _normalize_space(name)
+    name = re.sub(r"^(?:автор|author|by)\b\s*[:\-–—]?\s*", "", name, flags=re.IGNORECASE)
+    name = name.strip()
+    if name and name == name.lower():
+        name = name.title()
+    return name
+
+
+def _clean_published_text(text: str) -> str:
+    text = _normalize_space(text)
+    text = re.sub(
+        r"^(?:опубликовано|дата публикации|published)\b\s*[:\-–—]?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text.strip()
+
+
+# ---------------------------------------------------------------------------
+# HTML → block model
+
+
+_SKIP_TAGS = {
+    "script",
+    "style",
+    "noscript",
+    "template",
+    "svg",
+    "canvas",
+    "iframe",
+    "object",
+    "embed",
+    "form",
+    "button",
+    "select",
+    "textarea",
+    "input",
+    "nav",
+    "footer",
+    "aside",
+    "img",
+    "picture",
+    "video",
+    "audio",
+    "source",
+    "track",
+    "map",
+    "area",
+}
+
+_SKIP_INLINE_TAGS = _SKIP_TAGS | {"head", "title", "link", "meta", "hr"}
+
+_BLOCK_TAGS = {
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "ul",
+}
+
+_CONTAINER_TAGS = {
+    "address",
+    "article",
+    "blockquote",
+    "center",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "dt",
+    "figcaption",
+    "figure",
+    "header",
+    "hgroup",
+    "main",
+    "section",
+    "summary",
+}
+
+_GENERIC_BOILERPLATE_SELECTOR = ", ".join(
+    [
+        "nav",
+        "footer",
+        "aside",
+        "form",
+        "button",
+        "svg",
+        "canvas",
+        "iframe",
+        "noscript",
+        "script",
+        "style",
+        "template",
+        "[role=navigation]",
+        "[role=contentinfo]",
+        "[role=complementary]",
+        "[role=banner]",
+        "[aria-hidden=true]",
+        ".social",
+        ".sharing",
+        ".related",
+        ".recommended",
+        ".comments",
+        ".comment-list",
+        ".newsletter",
+        ".subscription",
+        ".advertisement",
+        ".ads",
+        ".breadcrumbs",
+        ".breadcrumb",
+        ".post-tags",
+        ".author-bio",
+        ".author-card",
+        ".byline",
+        ".post-meta",
+        ".entry-meta",
+        ".article-meta",
+        ".post-author",
+        ".entry-author",
+        "[rel=author]",
+        ".published",
+        ".post-date",
+        ".entry-date",
+    ]
+)
+
+
+def _collapse_whitespace(text: str) -> str:
+    return re.sub(r"[ \t\r\n\f\v]+", " ", text)
+
+
+def _append_text(nodes: list[Inline], text: str) -> None:
+    if not text:
+        return
+    if nodes and isinstance(nodes[-1], Text):
+        nodes[-1].text += text
+    else:
+        nodes.append(Text(text))
+
+
+def _normalize_nodes(nodes: list[Inline], prev_space: bool) -> tuple[list[Inline], bool]:
+    result: list[Inline] = []
+    for node in nodes:
+        if isinstance(node, Text):
+            text = _collapse_whitespace(node.text)
+            if not text:
+                continue
+            if prev_space:
+                text = text.lstrip(" ")
+            text = re.sub(r" +", " ", text)
+            if not text:
+                continue
+            _append_text(result, text)
+            prev_space = text.endswith(" ")
+            continue
+
+        if isinstance(node, _INLINE_WRAPPERS):
+            children, new_prev_space = _normalize_nodes(node.children, prev_space)
+            if not children:
+                prev_space = new_prev_space
+                continue
+            if isinstance(node, Link):
+                new_node: Inline = Link(node.href, children)
+            else:
+                new_node = type(node)(children)
+            result.append(new_node)
+            prev_space = new_prev_space
+
+    return result, prev_space
+
+
+def _rstrip_nodes(nodes: list[Inline]) -> list[Inline]:
+    result = list(nodes)
+    while result:
+        last = result[-1]
+        if isinstance(last, Text):
+            stripped = last.text.rstrip(" ")
+            if stripped:
+                last.text = stripped
+                break
+            result.pop()
+            continue
+        children = _rstrip_nodes(last.children)
+        if children:
+            last.children = children
+            break
+        result.pop()
+    return result
+
+
+def _normalize_inlines(nodes: list[Inline]) -> list[Inline]:
+    normalized, _ = _normalize_nodes(nodes, prev_space=True)
+    return _rstrip_nodes(normalized)
+
+
+def _resolve_link(href: str, base_url: str) -> str | None:
+    href = href.strip()
+    if not href or href.startswith("#"):
+        return None
+    lower = href.lower()
+    if lower.startswith(("javascript:", "data:", "vbscript:")):
+        return None
+    if lower.startswith("mailto:"):
+        return href
+    try:
+        resolved = urljoin(base_url, href) if base_url else href
+        parts = urlsplit(resolved)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme in ("http", "https") and parts.netloc:
+        return resolved
+    if scheme == "mailto":
+        return resolved
+    return None
+
+
+def _inline_from_tag(tag: Tag, *, base_url: str, allow_links: bool) -> list[Inline]:
+    name = (tag.name or "").lower()
+    if name in _SKIP_INLINE_TAGS:
+        return []
+    if name == "br":
+        return [Text(" ")]
+    if name in ("strong", "b"):
+        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        return [Strong(children)] if children else []
+    if name in ("em", "i"):
+        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        return [Emphasis(children)] if children else []
+    if name in ("s", "del", "strike"):
+        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        return [Strike(children)] if children else []
+    if name in ("code", "kbd", "samp", "tt"):
+        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        return [InlineCode(children)] if children else []
+    if name == "sub":
+        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        return [Sub(children)] if children else []
+    if name == "sup":
+        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        return [Sup(children)] if children else []
+    if name == "a":
+        href = (tag.get("href") or "").strip()
+        if allow_links and href:
+            resolved = _resolve_link(href, base_url)
+            if resolved:
+                children = _extract_inlines(tag, base_url=base_url, allow_links=False)
+                if children:
+                    return [Link(resolved, children)]
+                return []
+        return _extract_inlines(tag, base_url=base_url, allow_links=False)
+    return _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+
+
+def _extract_inlines(node: Tag, *, base_url: str, allow_links: bool = True) -> list[Inline]:
+    result: list[Inline] = []
+    for child in node.children:
+        if isinstance(child, Comment):
+            continue
+        if isinstance(child, NavigableString):
+            if str(child):
+                _append_text(result, str(child))
+            continue
+        if isinstance(child, Tag):
+            result.extend(_inline_from_tag(child, base_url=base_url, allow_links=allow_links))
+    return result
+
+
+def _has_block_children(tag: Tag) -> bool:
+    for child in tag.children:
+        if isinstance(child, Tag) and (child.name or "").lower() in _BLOCK_TAGS:
+            return True
+    return False
+
+
+def _extract_code_text(element: Tag) -> str:
+    if (element.name or "").lower() == "pre":
+        code = element.find("code")
+        source = code if code is not None else element
+    else:
+        source = element
+    text = _element_raw_text(source)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in text.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ""
+    non_empty = [line for line in lines if line.strip()]
+    indent = min(len(line) - len(line.lstrip(" \t")) for line in non_empty)
+    return "\n".join("" if not line.strip() else line[indent:] for line in lines)
+
+
+def _extract_list(tag: Tag, *, base_url: str) -> ListBlock:
+    ordered = (tag.name or "").lower() == "ol"
+    try:
+        start = int(str(tag.get("start", "1")).strip())
+    except ValueError:
+        start = 1
+    list_items = tag.find_all("li", recursive=False)
+    result_items: list[ListItem] = []
+    for li in list_items:
+        inlines: list[Inline] = []
+        nested: list[ListBlock] = []
+        for child in li.children:
+            if isinstance(child, Comment):
+                continue
+            if isinstance(child, NavigableString):
+                if str(child):
+                    _append_text(inlines, str(child))
+                continue
+            if not isinstance(child, Tag):
+                continue
+            name = (child.name or "").lower()
+            if name in ("ul", "ol"):
+                nested_block = _extract_list(child, base_url=base_url)
+                if nested_block.items:
+                    nested.append(nested_block)
+            elif name in _SKIP_INLINE_TAGS:
+                continue
+            elif name in ("p", "div") and _has_block_children(child):
+                sub_inlines = _extract_inlines(child, base_url=base_url, allow_links=True)
+                if sub_inlines:
+                    if inlines:
+                        _append_text(inlines, " ")
+                    inlines.extend(sub_inlines)
+            else:
+                inlines.extend(_inline_from_tag(child, base_url=base_url, allow_links=True))
+        result_items.append(
+            ListItem(inlines=_normalize_inlines(inlines), children=nested)
+        )
+    return ListBlock(ordered=ordered, start=start, items=result_items)
+
+
+def _extract_table_blocks(table: Tag, *, base_url: str) -> list[Block]:
+    blocks: list[Block] = []
+    for row in table.find_all("tr"):
+        cells = row.find_all(["th", "td"], recursive=False)
+        if not cells:
+            continue
+        inlines: list[Inline] = []
+        for index, cell in enumerate(cells):
+            if index:
+                _append_text(inlines, " | ")
+            inlines.extend(_extract_inlines(cell, base_url=base_url, allow_links=True))
+        normalized = _normalize_inlines(inlines)
+        if normalized:
+            blocks.append(Paragraph(normalized))
+    return blocks
+
+
+def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
+    blocks: list[Block] = []
+    inline_buffer: list[Inline] = []
+
+    def flush_inline() -> None:
+        normalized = _normalize_inlines(inline_buffer)
+        inline_buffer.clear()
+        if normalized:
+            blocks.append(Paragraph(normalized))
+
+    for child in container.children:
+        if isinstance(child, Comment):
+            continue
+        if isinstance(child, NavigableString):
+            text = str(child)
+            if text.strip():
+                _append_text(inline_buffer, text)
+            elif inline_buffer:
+                _append_text(inline_buffer, " ")
+            continue
+        if not isinstance(child, Tag):
+            continue
+
+        name = (child.name or "").lower()
+        if name in _SKIP_TAGS:
+            continue
+        if name == "h1":
+            flush_inline()
+            continue
+        if name == "h2":
+            flush_inline()
+            heading = _element_text(child)
+            if heading:
+                blocks.append(SectionHeading(heading))
+            continue
+        if name in ("h3", "h4", "h5", "h6"):
+            flush_inline()
+            inlines = _normalize_inlines(
+                _extract_inlines(child, base_url=base_url, allow_links=True)
+            )
+            if inlines:
+                blocks.append(Subtitle(inlines))
+            continue
+        if name == "p":
+            flush_inline()
+            if _has_block_children(child):
+                blocks.extend(_walk_blocks(child, base_url=base_url))
+                continue
+            inlines = _normalize_inlines(
+                _extract_inlines(child, base_url=base_url, allow_links=True)
+            )
+            if inlines:
+                if len(inlines) == 1 and isinstance(inlines[0], Strong):
+                    # A paragraph that is entirely bold works as a subheading.
+                    blocks.append(Subtitle(inlines))
+                else:
+                    blocks.append(Paragraph(inlines))
+            continue
+        if name in ("ul", "ol"):
+            flush_inline()
+            list_block = _extract_list(child, base_url=base_url)
+            if list_block.items:
+                blocks.append(list_block)
+            continue
+        if name == "pre":
+            flush_inline()
+            code_text = _extract_code_text(child)
+            if code_text:
+                blocks.append(CodeBlock(code_text))
+            continue
+        if name == "table":
+            flush_inline()
+            blocks.extend(_extract_table_blocks(child, base_url=base_url))
+            continue
+        if name == "blockquote":
+            flush_inline()
+            blocks.extend(_walk_blocks(child, base_url=base_url))
+            continue
+        if name == "hr":
+            flush_inline()
+            continue
+        if name in ("br",):
+            if inline_buffer:
+                _append_text(inline_buffer, " ")
+            continue
+        if name == "time" and child.get("datetime") and not inline_buffer:
+            continue
+        if name in _CONTAINER_TAGS:
+            flush_inline()
+            if _has_block_children(child):
+                blocks.extend(_walk_blocks(child, base_url=base_url))
+            else:
+                inlines = _normalize_inlines(
+                    _extract_inlines(child, base_url=base_url, allow_links=True)
+                )
+                if inlines:
+                    blocks.append(Paragraph(inlines))
+            continue
+        inline_buffer.extend(_inline_from_tag(child, base_url=base_url, allow_links=True))
+
+    flush_inline()
+    return blocks
+
+
+# ---------------------------------------------------------------------------
+# Metadata extraction
+
+
+def _find_meta(soup: BeautifulSoup, key: str) -> str:
+    key_lower = key.lower()
+    for tag in soup.find_all("meta"):
+        for attr in ("name", "property", "itemprop"):
+            if (tag.get(attr) or "").strip().lower() == key_lower:
+                value = _normalize_space(tag.get("content") or "")
+                if value:
+                    return value
+    return ""
+
+
+def _page_title(soup: BeautifulSoup) -> str:
+    og_title = _find_meta(soup, "og:title")
+    if og_title:
+        return og_title
+    if soup.title is not None:
+        title = _element_text(soup.title)
+        for separator in (" | ", " — ", " – "):
+            if separator in title:
+                title = title.split(separator, 1)[0].strip()
+        if title:
+            return title
+    return ""
+
+
+def _canonical_url(soup: BeautifulSoup, source_url: str) -> str:
+    for link in soup.find_all("link", href=True):
+        rel = link.get("rel") or []
+        rels = rel if isinstance(rel, list) else str(rel).split()
+        if any(str(value).lower() == "canonical" for value in rels):
+            href = str(link.get("href") or "").strip()
+            if is_http_url(href):
+                return href
+    og_url = _find_meta(soup, "og:url")
+    if og_url and is_http_url(og_url):
+        return og_url
+    return source_url
+
+
+def _detect_language(soup: BeautifulSoup) -> str:
+    candidates: list[str] = []
+    if soup.html is not None:
+        candidates.append(str(soup.html.get("lang") or ""))
+    candidates.append(_find_meta(soup, "og:locale"))
+    for candidate in candidates:
+        token = re.split(r"[-_]", candidate.strip())[0].lower() if candidate else ""
+        if re.fullmatch(r"[a-z]{2,3}", token):
+            return token
+    return DEFAULT_LANG
+
+
+def _find_author_generic(soup: BeautifulSoup, root: Tag) -> str:
+    for meta_key in ("author", "article:author", "og:article:author"):
+        value = _find_meta(soup, meta_key)
+        if value and not value.lower().startswith(("http://", "https://")):
+            author = _normalize_author(value)
+            if author:
+                return author
+    selectors = (
+        "[rel=author]",
+        "[itemprop=author]",
+        ".author",
+        ".byline",
+        ".post-author",
+        ".entry-author",
+    )
+    for selector in selectors:
+        for element in root.select(selector):
+            text = _element_text(element)
+            if text and len(text) <= 80:
+                author = _normalize_author(text)
+                if author:
+                    return author
+    return ""
+
+
+def _find_date_generic(soup: BeautifulSoup, root: Tag) -> tuple[date | None, str]:
+    candidates: list[str] = []
+    for meta_key in ("article:published_time", "datePublished", "date"):
+        value = _find_meta(soup, meta_key)
+        if value:
+            candidates.append(value)
+    for time_tag in root.find_all("time"):
+        for attr in ("datetime", "content"):
+            value = str(time_tag.get(attr) or "").strip()
+            if value:
+                candidates.append(value)
+        text = _element_text(time_tag)
+        if text:
+            candidates.append(text)
+    for selector in (".date", ".published", ".post-date", ".entry-date", ".pubdate"):
+        for element in root.select(selector):
+            text = _element_text(element)
+            if text:
+                candidates.append(text)
+    for candidate in candidates:
+        parsed = _parse_date_text(candidate)
+        if parsed is not None:
+            text = _clean_published_text(candidate)
+            if re.search(r"\d{4}-\d{2}-\d{2}", text) or not re.search(
+                r"[A-Za-zА-Яа-яЁё]", text
+            ):
+                text = _russian_date_text(parsed)
+            return parsed, text
+    return None, ""
+
+
+def _find_annotation_generic(soup: BeautifulSoup) -> str | None:
+    for key in ("og:description", "description"):
+        value = _find_meta(soup, key)
+        if value:
+            return value
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Generic semantic article extraction
+
+
+def _find_semantic_root(soup: BeautifulSoup) -> Tag | None:
+    best: tuple[int, int, Tag] | None = None
+    for priority, selector in enumerate(
+        ("article", "[itemprop=articleBody]", "main", "[role=main]")
+    ):
+        for element in soup.select(selector):
+            if element.find_parent(["nav", "footer", "aside"]) is not None:
+                continue
+            text_length = len(_element_text(element))
+            if text_length == 0:
+                continue
+            candidate = (priority, -text_length, element)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+    return best[2] if best is not None else None
+
+
+def _extract_generic_article(soup: BeautifulSoup, root: Tag, source_url: str) -> Article:
+    base_url = _canonical_url(soup, source_url)
+    h1 = root.find("h1")
+    title = _element_text(h1) if h1 is not None else ""
+    if not title:
+        title = _page_title(soup)
+    if not title:
+        raise ExtractionError("Не удалось определить заголовок статьи")
+
+    author = _find_author_generic(soup, root)
+    published, published_text = _find_date_generic(soup, root)
+    lang = _detect_language(soup)
+    annotation = _find_annotation_generic(soup)
+
+    for element in root.select(_GENERIC_BOILERPLATE_SELECTOR):
+        if element is not root:
+            element.decompose()
+
+    blocks = _walk_blocks(root, base_url=base_url)
+    if not any(not isinstance(block, SectionHeading) for block in blocks):
+        raise ExtractionError("В найденном контейнере статьи нет текстового содержимого")
+
+    return Article(
+        title=title,
+        author=author,
+        published=published,
+        published_text=published_text,
+        lang=lang,
+        genre=DEFAULT_GENRE,
+        source_url=base_url,
+        annotation=annotation,
+        blocks=blocks,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pytex / Tilda fallback extraction
+
+
+def _find_tilda_records(soup: BeautifulSoup) -> list[Tag] | None:
+    all_records = soup.find(id="allrecords")
+    if all_records is None:
+        return None
+    if all_records.select_one(".t-text, .t-heading, .t120, .t264") is None:
+        return None
+    records = [
+        record
+        for record in all_records.find_all("div", class_="t-rec")
+        if record.find_parent("div", class_="t-rec") is None
+    ]
+    return records or None
+
+
+def _looks_like_role(text: str) -> bool:
+    lower = text.lower().strip()
+    if re.search(r"\b(ex-|senior|junior|middle|lead|principal|staff|head|cto|ceo|founder)\b", lower):
+        return True
+    if re.search(r"\b(engineer|developer|разработчик|инженер|автор)\b", lower):
+        return True
+    return False
+
+
+def _is_tilda_boilerplate_record(record: Tag) -> bool:
+    classes = " ".join(record.get("class") or []).lower()
+    if "uc-scrollmenu" in classes or "footer" in classes:
+        return True
+    if record.find("nav") is not None or record.select_one(".t450") is not None:
+        return True
+    if record.select_one(".t185") is not None:
+        return True
+    text = _element_text(record)
+    if "Публичная оферта" in text or "©" in text or "ИНН" in text or "ОГРНИП" in text:
+        return True
+    return False
+
+
+def _extract_tilda_article(soup: BeautifulSoup, source_url: str) -> Article:
+    records = _find_tilda_records(soup)
+    if records is None:
+        raise ExtractionError("Не удалось найти контейнер статьи")
+    base_url = _canonical_url(soup, source_url)
+
+    hero = next((record for record in records if record.find("h1") is not None), None)
+    title = ""
+    raw_author = ""
+    annotation: str | None = None
+    if hero is not None:
+        h1 = hero.find("h1")
+        if h1 is not None:
+            if _element_text(h1):
+                title = _element_text(h1)
+            elif h1.parent is not None:
+                title = _element_text(h1.parent)
+        atoms: list[str] = []
+        for atom in hero.select(".tn-atom"):
+            text = _element_text(atom)
+            if text and text not in atoms:
+                atoms.append(text)
+        if not title:
+            title = _find_meta(soup, "og:title") or _page_title(soup)
+        for text in atoms:
+            if text != title and title not in text:
+                raw_author = text
+                break
+        for text in atoms:
+            if text in (title, raw_author) or title in text:
+                continue
+            if len(text) >= 20 and not _looks_like_role(text):
+                annotation = text
+                break
+    if not title:
+        title = _page_title(soup)
+    if not title:
+        raise ExtractionError("Не удалось определить заголовок статьи")
+
+    if not raw_author and hero is not None:
+        raw_author = _find_author_generic(soup, hero)
+    if not raw_author:
+        raw_author = _find_meta(soup, "author")
+    author = _normalize_author(raw_author)
+    if annotation is None:
+        annotation = _find_annotation_generic(soup)
+    lang = _detect_language(soup)
+
+    blocks: list[Block] = []
+    published: date | None = None
+    published_text = ""
+
+    for record in records:
+        if record is hero:
+            continue
+        if _is_tilda_boilerplate_record(record):
+            continue
+
+        if record.select_one(".t120") is not None:
+            for heading in record.select("h2, .t120__title"):
+                text = _element_text(heading)
+                if text:
+                    blocks.append(SectionHeading(text))
+            for descr in record.select(".t120__descr"):
+                inlines = _normalize_inlines(
+                    _extract_inlines(descr, base_url=base_url, allow_links=True)
+                )
+                if inlines:
+                    blocks.append(Subtitle(inlines))
+            continue
+
+        if record.select_one(".t264") is not None:
+            for heading in record.select(".t264__title"):
+                inlines = _normalize_inlines(
+                    _extract_inlines(heading, base_url=base_url, allow_links=True)
+                )
+                if inlines:
+                    blocks.append(Subtitle(inlines))
+            for pre in record.select("pre"):
+                code_text = _extract_code_text(pre)
+                if code_text:
+                    blocks.append(CodeBlock(code_text))
+            if not record.find("pre"):
+                for code_element in record.select("code"):
+                    code_text = _extract_code_text(code_element)
+                    if code_text:
+                        blocks.append(CodeBlock(code_text))
+            continue
+
+        text_divs = record.select(".t-text")
+        if not text_divs:
+            continue
+        if len(text_divs) == 1 and not text_divs[0].find(
+            ["p", "ul", "ol", "pre", "h2", "h3", "div"]
+        ):
+            raw_text = _element_text(text_divs[0])
+            if re.match(r"^(?:Опубликовано|Дата публикации)\b", raw_text, re.IGNORECASE):
+                parsed = _parse_date_text(raw_text)
+                if parsed is not None:
+                    published = parsed
+                    published_text = _clean_published_text(raw_text)
+                continue
+        for text_div in text_divs:
+            blocks.extend(_walk_blocks(text_div, base_url=base_url))
+
+    if not any(not isinstance(block, SectionHeading) for block in blocks):
+        raise ExtractionError("Не удалось извлечь основной текст статьи")
+
+    if published is None:
+        published, published_text = _find_date_generic(soup, soup)
+    if published is not None and not published_text:
+        published_text = _russian_date_text(published)
+
+    return Article(
+        title=title,
+        author=author,
+        published=published,
+        published_text=published_text,
+        lang=lang,
+        genre=DEFAULT_GENRE,
+        source_url=base_url,
+        annotation=annotation,
+        blocks=blocks,
+    )
+
+
+def extract_article(html: str, source_url: str) -> Article:
+    """Extract the main article content and metadata from HTML."""
+    if not html or not html.strip():
+        raise ExtractionError("Получен пустой HTML-документ")
+    try:
+        soup = BeautifulSoup(html, "lxml")
+    except Exception as exc:  # pragma: no cover - defensive against parser errors
+        raise ExtractionError(f"Не удалось разобрать HTML: {exc}") from exc
+
+    if soup.find(["html", "body"]) is None and soup.find(True) is None:
+        raise ExtractionError("HTML-документ не содержит разметки")
+
+    if _find_tilda_records(soup) is not None:
+        return _extract_tilda_article(soup, source_url)
+
+    root = _find_semantic_root(soup)
+    if root is not None:
+        return _extract_generic_article(soup, root, source_url)
+
+    raise ExtractionError(
+        "Не удалось найти основной контент статьи: нет семантического контейнера article/main"
+    )
+
+
+# ---------------------------------------------------------------------------
+# FB2 rendering
+
+
+def _qn(tag: str) -> str:
+    return f"{{{FB2_NS}}}{tag}"
+
+
+def _append_text_node(parent: etree._Element, text: str) -> None:
+    if not text:
+        return
+    if len(parent) == 0:
+        parent.text = (parent.text or "") + text
+    else:
+        last = parent[-1]
+        last.tail = (last.tail or "") + text
+
+
+def _append_inlines(
+    parent: etree._Element,
+    inlines: list[Inline],
+    *,
+    initial_text: str = "",
+) -> None:
+    if initial_text:
+        _append_text_node(parent, initial_text)
+    for node in inlines:
+        if isinstance(node, Text):
+            _append_text_node(parent, node.text)
+        elif isinstance(node, Strong):
+            child = etree.SubElement(parent, _qn("strong"))
+            _append_inlines(child, node.children)
+        elif isinstance(node, Emphasis):
+            child = etree.SubElement(parent, _qn("emphasis"))
+            _append_inlines(child, node.children)
+        elif isinstance(node, Strike):
+            child = etree.SubElement(parent, _qn("strikethrough"))
+            _append_inlines(child, node.children)
+        elif isinstance(node, InlineCode):
+            child = etree.SubElement(parent, _qn("code"))
+            _append_inlines(child, node.children)
+        elif isinstance(node, Sub):
+            child = etree.SubElement(parent, _qn("sub"))
+            _append_inlines(child, node.children)
+        elif isinstance(node, Sup):
+            child = etree.SubElement(parent, _qn("sup"))
+            _append_inlines(child, node.children)
+        elif isinstance(node, Link):
+            link = etree.SubElement(parent, _qn("a"))
+            link.set(f"{{{XLINK_NS}}}href", node.href)
+            _append_inlines(link, node.children)
+
+
+def _add_author(parent: etree._Element, author: str) -> None:
+    parts = author.split()
+    author_element = etree.SubElement(parent, _qn("author"))
+    if len(parts) >= 2:
+        etree.SubElement(author_element, _qn("first-name")).text = parts[0]
+        if len(parts) > 2:
+            etree.SubElement(author_element, _qn("middle-name")).text = " ".join(parts[1:-1])
+        etree.SubElement(author_element, _qn("last-name")).text = parts[-1]
+    else:
+        etree.SubElement(author_element, _qn("nickname")).text = parts[0] if parts else NEUTRAL_AUTHOR
+
+
+def _split_sections(blocks: list[Block]) -> list[tuple[str | None, list[Block]]]:
+    sections: list[tuple[str | None, list[Block]]] = []
+    title: str | None = None
+    content: list[Block] = []
+    for block in blocks:
+        if isinstance(block, SectionHeading):
+            if content:
+                sections.append((title, content))
+            title = block.text
+            content = []
+        else:
+            content.append(block)
+    if content:
+        sections.append((title, content))
+    return sections
+
+
+def _render_list(parent: etree._Element, block: ListBlock, depth: int) -> None:
+    for index, item in enumerate(block.items):
+        paragraph = etree.SubElement(parent, _qn("p"))
+        if block.ordered:
+            marker = f"{block.start + index}. "
+        else:
+            marker = "• "
+        prefix = "  " * depth + marker
+        _append_inlines(paragraph, item.inlines, initial_text=prefix)
+        for child in item.children:
+            _render_list(parent, child, depth + 1)
+
+
+def _render_block(parent: etree._Element, block: Block) -> None:
+    if isinstance(block, Paragraph):
+        paragraph = etree.SubElement(parent, _qn("p"))
+        _append_inlines(paragraph, block.inlines)
+    elif isinstance(block, Subtitle):
+        subtitle = etree.SubElement(parent, _qn("subtitle"))
+        _append_inlines(subtitle, block.inlines)
+    elif isinstance(block, CodeBlock):
+        paragraph = etree.SubElement(parent, _qn("p"))
+        code = etree.SubElement(paragraph, _qn("code"))
+        code.text = block.text
+    elif isinstance(block, ListBlock):
+        _render_list(parent, block, 0)
+
+
+_INDENT_ELEMENTS = {
+    "FictionBook",
+    "description",
+    "title-info",
+    "document-info",
+    "author",
+    "body",
+    "section",
+    "title",
+    "annotation",
+}
+
+
+def _indent_structural(element: etree._Element, level: int = 0) -> None:
+    if not isinstance(element.tag, str):
+        return
+    local_name = etree.QName(element).localname
+    if local_name not in _INDENT_ELEMENTS:
+        return
+    children = list(element)
+    if not children:
+        return
+    element.text = "\n" + "  " * (level + 1)
+    for index, child in enumerate(children):
+        _indent_structural(child, level + 1)
+        child.tail = "\n" + "  " * (level + 1 if index < len(children) - 1 else level)
+
+
+def _document_id(article: Article) -> str:
+    digest = hashlib.sha1(
+        f"{article.source_url}|{article.title}".encode("utf-8")
+    ).hexdigest()
+    return f"html2fb2-{digest[:16]}"
+
+
+def render_fb2(article: Article, *, document_date: date | None = None) -> str:
+    """Render an extracted article as an FB2 2.1 XML string."""
+    if not article.title.strip():
+        raise ConversionError("Нельзя сформировать FB2 без названия статьи")
+    sections = _split_sections(article.blocks)
+    if not sections:
+        raise ConversionError("В статье нет содержимого для FB2")
+
+    root = etree.Element(_qn("FictionBook"), nsmap={None: FB2_NS, "xlink": XLINK_NS})
+
+    description = etree.SubElement(root, _qn("description"))
+    title_info = etree.SubElement(description, _qn("title-info"))
+    etree.SubElement(title_info, _qn("genre")).text = article.genre or DEFAULT_GENRE
+    _add_author(title_info, article.author.strip() or NEUTRAL_AUTHOR)
+    etree.SubElement(title_info, _qn("book-title")).text = article.title
+    if article.annotation:
+        annotation = etree.SubElement(title_info, _qn("annotation"))
+        etree.SubElement(annotation, _qn("p")).text = article.annotation
+    if article.published is not None:
+        title_date = etree.SubElement(title_info, _qn("date"))
+        title_date.set("value", article.published.isoformat())
+        title_date.text = article.published_text or _russian_date_text(article.published)
+    etree.SubElement(title_info, _qn("lang")).text = article.lang or DEFAULT_LANG
+
+    document_info = etree.SubElement(description, _qn("document-info"))
+    doc_author = etree.SubElement(document_info, _qn("author"))
+    etree.SubElement(doc_author, _qn("nickname")).text = "html2fb2"
+    etree.SubElement(document_info, _qn("program-used")).text = f"html2fb2 {__version__}"
+    created_date = document_date or date.today()
+    doc_date = etree.SubElement(document_info, _qn("date"))
+    doc_date.set("value", created_date.isoformat())
+    doc_date.text = created_date.isoformat()
+    etree.SubElement(document_info, _qn("src-url")).text = article.source_url
+    etree.SubElement(document_info, _qn("id")).text = _document_id(article)
+    etree.SubElement(document_info, _qn("version")).text = "1.0"
+
+    body = etree.SubElement(root, _qn("body"))
+    body_title = etree.SubElement(body, _qn("title"))
+    etree.SubElement(body_title, _qn("p")).text = article.title
+    for section_title, blocks in sections:
+        section = etree.SubElement(body, _qn("section"))
+        if section_title is not None:
+            title_element = etree.SubElement(section, _qn("title"))
+            etree.SubElement(title_element, _qn("p")).text = section_title
+        for block in blocks:
+            _render_block(section, block)
+
+    _indent_structural(root, 0)
+    data = etree.tostring(root, encoding="utf-8", xml_declaration=True, pretty_print=False)
+    data = data.replace(
+        b"<?xml version='1.0' encoding='utf-8'?>",
+        b'<?xml version="1.0" encoding="utf-8"?>',
+        1,
+    )
+    if not data.endswith(b"\n"):
+        data += b"\n"
+    return data.decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Output paths and top-level API
+
+
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_WINDOWS_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
+
+
+def _sanitize_filename(name: str) -> str:
+    name = _INVALID_FILENAME_RE.sub("_", name).strip(" .")
+    name = re.sub(r" {2,}", " ", name)
+    if not name:
+        return "article"
+    if name.upper() in _RESERVED_WINDOWS_NAMES:
+        name += "_"
+    return name[:120]
+
+
+def default_output_filename(source: str | Path) -> str:
+    """Choose a readable .fb2 file name from a .url path or a URL."""
+    source_text = str(source).strip()
+    if "://" in source_text:
+        if is_http_url(source_text):
+            parts = urlsplit(source_text)
+            path = unquote(parts.path).rstrip("/")
+            segment = path.rsplit("/", 1)[-1] if path else ""
+            segment = re.sub(
+                r"\.(?:html?|php|aspx?|jsp)$", "", segment, flags=re.IGNORECASE
+            )
+            name = segment or parts.hostname or "article"
+        else:
+            name = "article"
+    else:
+        name = Path(source_text).stem or "article"
+    return _sanitize_filename(name) + ".fb2"
+
+
+def resolve_output_path(
+    source: str | Path,
+    output: str | Path | None = None,
+    *,
+    out_dir: str | Path = "Out",
+) -> Path:
+    """Resolve the FB2 output path for a source and optional -o value."""
+    default_name = default_output_filename(source)
+    if output is None:
+        return Path(out_dir) / default_name
+    raw_output = str(output)
+    output_path = Path(output)
+    if raw_output.endswith(("/", "\\")) or (output_path.exists() and output_path.is_dir()):
+        return output_path / default_name
+    return output_path
+
+
+def html_to_fb2(
+    source: str | Path,
+    *,
+    client: httpx.Client | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> str:
+    """Convert an article at *source* (.url path, URL, or local HTML) into FB2 XML."""
+    html, source_url = _load_source_html(str(source), timeout=timeout, client=client)
+    article = extract_article(html, source_url)
+    return render_fb2(article)
+
+
+def save_fb2(
+    source: str | Path,
+    output: str | Path | None = None,
+    *,
+    client: httpx.Client | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    out_dir: str | Path = "Out",
+) -> Path:
+    """Convert *source*, atomically save the FB2 file, and return its path."""
+    source_text = str(source).strip()
+    output_path = resolve_output_path(source_text, output, out_dir=out_dir)
+    xml = html_to_fb2(source_text, client=client, timeout=timeout)
+    temp_path: Path | None = None
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            dir=str(output_path.parent),
+        )
+        temp_path = Path(temp_name)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(xml)
+            if not xml.endswith("\n"):
+                handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, output_path)
+        temp_path = None
+    except OSError as exc:
+        raise OutputError(f"Не удалось сохранить FB2 в {output_path}: {exc}") from exc
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return output_path

@@ -1,0 +1,781 @@
+from __future__ import annotations
+
+import difflib
+from datetime import date
+from html import escape as html_escape
+from pathlib import Path
+
+import pytest
+from lxml import etree
+
+from html2fb2.convert import (
+    FB2_NS,
+    NEUTRAL_AUTHOR,
+    XLINK_NS,
+    ExtractionError,
+    extract_article,
+    render_fb2,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+ROOT = Path(__file__).resolve().parents[1]
+XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
+XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
+NS = {"fb": FB2_NS, "xlink": XLINK_NS}
+
+PYTEX_URL = (
+    "https://pytex.school/blog/agent-ready-repository"
+    "?utm_source=telegram&utm_medium=social&utm_campaign=regular"
+)
+
+EXPECTED_CODE_BLOCKS = [
+    "Установи для текущего проекта скиллы:\n\n"
+    "- ponytail-audit\n"
+    "- agent-ready-repo\n"
+    "- grill-with-docs\n"
+    "- to-spec\n"
+    "- to-tickets\n"
+    "- implement-spec\n"
+    "- code-review\n\n"
+    "Используй свой штатный способ установки. Если не находишь скилл или видишь "
+    "несколько одноимённых, уточни источник у меня.",
+    "Запусти skill ponytail-audit для текущего репозитория.",
+    "Используй skill agent-ready-repo. Репозиторий пустой.\n\n"
+    "Если стек ещё не понятен, уточни его у меня. Предложи короткий AGENTS.md "
+    "с правилами для первых задач и одну понятную команду для проверки изменений. "
+    "Покажи, что нужно добавить сейчас и что может подождать. Файлы пока не меняй.",
+    "Используй skill agent-ready-repo. В репозитории уже есть код.\n\n"
+    "Проверь AGENTS.md, документацию и существующие команды проверки. Покажи до трёх "
+    "проблем, из-за которых агенту сложнее работать по правилам проекта, и объясни, "
+    "как проверить, что предлагаемые изменения помогли. Пока не меняй файлы и не "
+    "создавай задачи.",
+    "Используй skill grill-with-docs.\n\n[Вставь сюда описание текущей задачи или фичи.]",
+    "repository/\n"
+    "├── AGENTS.md                # правила проекта и команды проверки\n"
+    "└── docs/\n"
+    "    ├── GLOSSARY.md          # термины проекта\n"
+    "    └── adr/\n"
+    "        └── 0001-example.md  # архитектурное решение",
+    "Используй skill grill-with-docs, чтобы спланировать реализацию фичи.\n\n"
+    "[Вставь сюда своё ТЗ: что должно поменяться для пользователя и по каким признакам "
+    "будет понятно, что задача готова. Добавь ссылки на задачу, нужные файлы или "
+    "известные ограничения, если они есть.]\n\n"
+    "Код пока не пиши. Сначала согласуем план.",
+    "Используй skill code-review. Проверь дифф [ветка или PR].\n"
+    "Спека — [ссылка или текст].\n\n"
+    "Сверь изменения со спекой, правилами и стандартами из AGENTS.md и применимыми ADR. "
+    "Для каждой находки укажи файл и строку, сценарий, в котором проявится проблема, "
+    "и её серьёзность. Если существенных находок нет, так и скажи. Код не меняй.",
+]
+
+EXPECTED_LINKS = [
+    ("https://solvit.space/", "Солвите"),
+    (
+        "https://github.com/DietrichGebert/ponytail/tree/main/skills/ponytail-audit",
+        "ponytail-audit",
+    ),
+    (
+        "https://github.com/mblode/agent-skills/tree/main/skills/agent-ready-repo",
+        "agent-ready-repo",
+    ),
+    ("https://github.com/mattpocock/skills", "репозитория Мэтта Покока"),
+    ("https://github.com/rtk-ai/rtk", "RTK"),
+    (
+        "https://github.com/mattpocock/skills/tree/main/skills/engineering/code-review",
+        "code-review",
+    ),
+]
+
+def load_fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def parse_fb2(xml: str) -> etree._Element:
+    return etree.fromstring(xml.encode("utf-8"))
+
+
+def normalize_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def fb2_body_block_lines(root: etree._Element) -> list[str]:
+    body = root.find("fb:body", NS)
+    assert body is not None
+    lines: list[str] = []
+    title = body.find("fb:title", NS)
+    if title is not None:
+        lines.append(normalize_text("".join(title.itertext())))
+    for section in body.findall("fb:section", NS):
+        section_title = section.find("fb:title", NS)
+        if section_title is not None:
+            lines.append(normalize_text("".join(section_title.itertext())))
+        for child in section:
+            if not isinstance(child.tag, str):
+                continue
+            if etree.QName(child).localname in ("p", "subtitle"):
+                text = normalize_text("".join(child.itertext()))
+                if text:
+                    lines.append(text)
+    return lines
+
+
+def validate_against_xsd(xml: str) -> None:
+    if not XSD_PATH.exists():
+        pytest.skip("FB2 XSD schema is not available")
+    fb2_doc = etree.parse(str(XSD_PATH))
+    if XLINK_XSD_PATH.exists():
+        xs_ns = "http://www.w3.org/2001/XMLSchema"
+        xlink_import = etree.Element(f"{{{xs_ns}}}import")
+        xlink_import.set("namespace", XLINK_NS)
+        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
+        fb2_doc.getroot().insert(0, xlink_import)
+    schema = etree.XMLSchema(fb2_doc)
+    root = parse_fb2(xml)
+    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
+
+
+@pytest.fixture(scope="module")
+def pytex_html() -> str:
+    return load_fixture("pytex_article.html")
+
+
+@pytest.fixture(scope="module")
+def pytex_article(pytex_html: str):
+    return extract_article(pytex_html, PYTEX_URL)
+
+
+@pytest.fixture(scope="module")
+def pytex_xml(pytex_article) -> str:
+    return render_fb2(pytex_article)
+
+
+@pytest.fixture(scope="module")
+def pytex_root(pytex_xml: str) -> etree._Element:
+    return parse_fb2(pytex_xml)
+
+
+@pytest.fixture(scope="module")
+def semantic_html() -> str:
+    return load_fixture("semantic_article.html")
+
+
+@pytest.fixture(scope="module")
+def semantic_article(semantic_html: str):
+    return extract_article(semantic_html, "https://example.com/blog/release-process?utm=x")
+
+
+@pytest.fixture(scope="module")
+def semantic_xml(semantic_article) -> str:
+    return render_fb2(semantic_article)
+
+
+@pytest.fixture(scope="module")
+def semantic_root(semantic_xml: str) -> etree._Element:
+    return parse_fb2(semantic_xml)
+
+
+# ---------------------------------------------------------------------------
+# Pytex fixture extraction
+
+
+def test_pytex_metadata(pytex_article) -> None:
+    assert pytex_article.title == "Подготовка репозитория к агентской разработке"
+    assert pytex_article.author == "Артём Шумейко"
+    assert pytex_article.published == date(2026, 12, 14)
+    assert pytex_article.published_text == "14 декабря 2026"
+    assert pytex_article.lang == "ru"
+    assert pytex_article.genre == "comp_programming"
+    assert pytex_article.source_url == "https://pytex.school/blog/agent-ready-repository"
+    assert pytex_article.annotation == (
+        "Как подготовить репозиторий к работе с агентами, поручить им фичу "
+        "и проверить изменения перед ревью."
+    )
+
+
+def test_pytex_sections_in_fb2(pytex_root) -> None:
+    sections = pytex_root.xpath("./fb:body/fb:section", namespaces=NS)
+    assert len(sections) == 5
+    assert sections[0].find("fb:title", namespaces=NS) is None
+    titles = [
+        normalize_text("".join(section.xpath("./fb:title//text()", namespaces=NS)))
+        for section in sections[1:]
+    ]
+    assert titles == [
+        "1. Подготовка репозитория",
+        "2. Разработка новой функциональности",
+        "3. Код-ревью и работа над ошибками",
+        "Главная мысль",
+    ]
+    body_title = normalize_text(
+        "".join(pytex_root.xpath("./fb:body/fb:title//text()", namespaces=NS))
+    )
+    assert body_title == "Подготовка репозитория к агентской разработке"
+    for section in sections:
+        assert section.findall("fb:section", namespaces=NS) == []
+        assert section.find("fb:p", namespaces=NS) is not None or section.find(
+            "fb:subtitle", namespaces=NS
+        ) is not None
+
+
+def test_pytex_fb2_xml_and_metadata(pytex_xml: str, pytex_root) -> None:
+    assert pytex_xml.startswith('<?xml version="1.0" encoding="utf-8"?>\n')
+    assert pytex_root.tag == f"{{{FB2_NS}}}FictionBook"
+    assert pytex_root.nsmap[None] == FB2_NS
+    assert pytex_root.nsmap["xlink"] == XLINK_NS
+    assert 'xmlns:xlink="http://www.w3.org/1999/xlink"' in pytex_xml
+
+    assert pytex_root.xpath("string(./fb:description/fb:title-info/fb:genre)", namespaces=NS) == (
+        "comp_programming"
+    )
+    assert pytex_root.xpath(
+        "string(./fb:description/fb:title-info/fb:author/fb:first-name)", namespaces=NS
+    ) == "Артём"
+    assert pytex_root.xpath(
+        "string(./fb:description/fb:title-info/fb:author/fb:last-name)", namespaces=NS
+    ) == "Шумейко"
+    assert pytex_root.xpath(
+        "string(./fb:description/fb:title-info/fb:book-title)", namespaces=NS
+    ) == "Подготовка репозитория к агентской разработке"
+    date_element = pytex_root.find("./fb:description/fb:title-info/fb:date", namespaces=NS)
+    assert date_element is not None
+    assert date_element.get("value") == "2026-12-14"
+    assert date_element.text == "14 декабря 2026"
+    assert pytex_root.xpath("string(./fb:description/fb:title-info/fb:lang)", namespaces=NS) == "ru"
+    assert "Как подготовить репозиторий к работе с агентами" in pytex_root.xpath(
+        "string(./fb:description/fb:title-info/fb:annotation)", namespaces=NS
+    )
+
+    doc_info = pytex_root.find("./fb:description/fb:document-info", namespaces=NS)
+    assert doc_info is not None
+    assert doc_info.find("fb:author", namespaces=NS) is not None
+    doc_date = doc_info.find("fb:date", namespaces=NS)
+    assert doc_date is not None and doc_date.text == date.today().isoformat()
+    assert doc_info.findtext("fb:src-url", namespaces=NS) == (
+        "https://pytex.school/blog/agent-ready-repository"
+    )
+    assert doc_info.findtext("fb:id", namespaces=NS)
+    assert doc_info.findtext("fb:version", namespaces=NS) == "1.0"
+
+
+def test_pytex_preserves_prompt_code_blocks(pytex_root) -> None:
+    code_elements = pytex_root.xpath(".//fb:body//fb:p/fb:code", namespaces=NS)
+    assert [code.text for code in code_elements] == EXPECTED_CODE_BLOCKS
+    assert len(code_elements) == 8
+    for code in code_elements:
+        assert "nominify" not in (code.text or "")
+
+
+def test_pytex_preserves_prompt_titles_as_subtitles(pytex_root) -> None:
+    subtitles = [
+        "".join(element.itertext())
+        for element in pytex_root.xpath(".//fb:body//fb:subtitle", namespaces=NS)
+    ]
+    assert subtitles == [
+        "Сначала установи скиллы. Скопируй промпт ниже и отправь его своему агенту.",
+        "Промпт для установки скиллов",
+        "Проверка существующего репозитория",
+        "Промпт для проверки кода",
+        "Подготовка репозитория к работе с агентом",
+        "Промпт для пустого репозитория",
+        "Промпт для существующего репозитория",
+        "Передача знаний о проекте",
+        "Промпт для grill-with-docs",
+        "Пример структуры файлов",
+        "Пометки о костылях",
+        "Инструкции для нескольких репозиториев",
+        "Промпт для планирования реализации фичи",
+        "Промпт для независимого ревью",
+    ]
+    heading_subtitles = [
+        element
+        for element in pytex_root.xpath(".//fb:body//fb:subtitle", namespaces=NS)
+        if element.find("fb:strong", namespaces=NS) is not None
+        and element.find("fb:strong", namespaces=NS).text == "Проверка существующего репозитория"
+    ]
+    assert len(heading_subtitles) == 1
+
+
+def test_pytex_preserves_links(pytex_root, pytex_xml: str) -> None:
+    links = pytex_root.xpath(".//fb:body//fb:a", namespaces=NS)
+    actual = [
+        (link.get(f"{{{XLINK_NS}}}href"), "".join(link.itertext()))
+        for link in links
+    ]
+    assert actual == EXPECTED_LINKS
+    assert "xlink:href=" in pytex_xml
+    # Links must not be nested inside each other.
+    for link in links:
+        assert link.xpath(".//fb:a", namespaces=NS) == []
+
+
+def test_pytex_link_punctuation_stays_outside_anchor(pytex_root) -> None:
+    first_paragraph = pytex_root.xpath("./fb:body/fb:section[1]/fb:p[1]", namespaces=NS)[0]
+    text = "".join(first_paragraph.itertext())
+    assert "на Солвите, моём" in text
+    link = first_paragraph.find("fb:a", namespaces=NS)
+    assert link is not None and link.text == "Солвите"
+    assert link.tail is not None and link.tail.startswith(", моём")
+
+
+def test_pytex_preserves_inline_formatting(pytex_root) -> None:
+    strong_texts = [
+        normalize_text("".join(element.itertext()))
+        for element in pytex_root.xpath(".//fb:body//fb:strong", namespaces=NS)
+    ]
+    for expected in (
+        "Проверка существующего репозитория",
+        "Подготовка репозитория к работе с агентом",
+        "Передача знаний о проекте",
+        "AGENTS.md",
+        "ADR",
+        "grill-with-docs",
+        "to-spec",
+        "to-tickets",
+        "implement-spec",
+        "Пометки о костылях",
+        "Инструкции для нескольких репозиториев",
+    ):
+        assert expected in strong_texts
+    glossary_paragraph = [
+        paragraph
+        for paragraph in pytex_root.xpath(".//fb:body//fb:p", namespaces=NS)
+        if normalize_text("".join(paragraph.itertext())).startswith("Глоссарий пригодится")
+    ]
+    assert len(glossary_paragraph) == 1
+    paragraph_text = normalize_text("".join(glossary_paragraph[0].itertext()))
+    assert paragraph_text.startswith("Глоссарий пригодится, чтобы агент говорил с командой")
+    assert "в ADR записывай" in paragraph_text
+    assert "скилл grill-with-docs из репозитория Мэтта Покока" in paragraph_text
+    assert glossary_paragraph[0].find("fb:strong", namespaces=NS).text == "Глоссарий"
+
+
+def test_pytex_excludes_navigation_footer_cta_and_media(pytex_xml: str, pytex_root) -> None:
+    full_text = "".join(pytex_root.itertext())
+    forbidden = [
+        "Обучение",
+        "Корпоративным клиентам",
+        "Отзывы",
+        "Наши курсы",
+        "Меню",
+        "Pytex",
+        "Публичная оферта",
+        "Политика обработки персональных данных",
+        "ИНН",
+        "ОГРНИП",
+        "©",
+        "Курсы для разработчиков",
+        "Посмотреть курсы",
+        "Senior Backend engineer",
+        "Ex-Самокат",
+        "Опубликовано",
+        "nominify",
+        "Рекламный",
+    ]
+    for fragment in forbidden:
+        assert fragment not in full_text, f"boilerplate leaked into FB2: {fragment!r}"
+    # The body must not contain navigation/footer/promo paragraphs.
+    body_text = "".join(pytex_root.xpath("./fb:body//text()", namespaces=NS))
+    for fragment in ("Обучение", "Публичная оферта", "Курсы для разработчиков", "Опубликовано"):
+        assert fragment not in body_text
+    assert pytex_root.xpath(".//fb:image | .//fb:binary | .//fb:img", namespaces=NS) == []
+    assert "<img" not in pytex_xml
+
+
+def test_pytex_text_matches_expected_fixture(pytex_root) -> None:
+    expected = [
+        line.strip()
+        for line in load_fixture("pytex_article_expected.txt").splitlines()
+        if line.strip()
+    ]
+    actual = fb2_body_block_lines(pytex_root)
+    diff = list(
+        difflib.unified_diff(
+            expected,
+            actual,
+            fromfile="expected fixture",
+            tofile="actual FB2 body",
+            lineterm="",
+        )
+    )
+    assert not diff, "FB2 body text differs from the fixture expectation:\n" + "\n".join(
+        diff
+    )
+    expected_full = normalize_text(" ".join(expected))
+    actual_full = normalize_text(
+        "".join(pytex_root.xpath("./fb:body//text()", namespaces=NS))
+    )
+    assert actual_full == expected_full
+    # Intro text is not duplicated in metadata or annotation.
+    assert (
+        normalize_text("".join(pytex_root.itertext())).count(
+            "Промпты ниже можно использовать сразу."
+        )
+        == 1
+    )
+
+
+def test_pytex_fb2_valid_against_xsd(pytex_xml: str) -> None:
+    validate_against_xsd(pytex_xml)
+
+
+@pytest.mark.parametrize("wrapper", ["main", "article"])
+def test_tilda_extraction_wins_over_semantic_wrapper(
+    pytex_html: str, wrapper: str
+) -> None:
+    wrapped = pytex_html.replace("<body>", f"<body><{wrapper}>", 1).replace(
+        "</body>", f"</{wrapper}></body>", 1
+    )
+    article = extract_article(wrapped, PYTEX_URL)
+    assert article.title == "Подготовка репозитория к агентской разработке"
+    assert article.author == "Артём Шумейко"
+    assert article.published == date(2026, 12, 14)
+    assert article.published_text == "14 декабря 2026"
+
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    full_text = normalize_text("".join(root.itertext()))
+    for forbidden in (
+        "Обучение",
+        "Корпоративным клиентам",
+        "Наши курсы",
+        "Меню",
+        "Публичная оферта",
+        "ИНН",
+        "ОГРНИП",
+        "©",
+        "Курсы для разработчиков",
+        "Посмотреть курсы",
+        "Senior Backend engineer",
+        "nominify",
+    ):
+        assert forbidden not in full_text, f"boilerplate leaked into FB2: {forbidden!r}"
+    assert "Промпт для независимого ревью" in full_text
+
+
+# ---------------------------------------------------------------------------
+# Generic semantic article extraction
+
+
+def test_semantic_article_metadata(semantic_article) -> None:
+    assert semantic_article.title == "Как устроить релизный процесс"
+    assert semantic_article.author == "Иван Петров"
+    assert semantic_article.published == date(2025, 3, 2)
+    assert semantic_article.published_text == "2 марта 2025"
+    assert semantic_article.lang == "ru"
+    assert semantic_article.genre == "comp_programming"
+    assert semantic_article.source_url == "https://example.com/blog/release-process"
+    assert semantic_article.annotation == "Краткое описание статьи о релизном процессе."
+
+
+def test_semantic_article_without_author_and_date_uses_neutral_author() -> None:
+    html = (
+        "<html lang='ru'><head><title>Заметка</title></head>"
+        "<body><main><article><h1>Заметка</h1>"
+        "<p>Текст заметки без автора и даты.</p>"
+        "</article></main></body></html>"
+    )
+    article = extract_article(html, "https://example.com/note")
+    assert article.title == "Заметка"
+    assert article.author == ""
+    assert article.published is None
+    assert article.published_text == ""
+
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    title_author = root.find("./fb:description/fb:title-info/fb:author", namespaces=NS)
+    assert title_author is not None
+    assert normalize_text("".join(title_author.itertext())) == NEUTRAL_AUTHOR
+    assert root.find("./fb:description/fb:title-info/fb:date", namespaces=NS) is None
+    doc_date = root.find("./fb:description/fb:document-info/fb:date", namespaces=NS)
+    assert doc_date is not None
+    assert doc_date.text == date.today().isoformat()
+    assert doc_date.get("value") == date.today().isoformat()
+    full_text = normalize_text("".join(root.itertext()))
+    assert "Артём Шумейко" not in full_text
+    assert "2026-12-14" not in full_text
+    assert "14 декабря 2026" not in full_text
+    assert "Текст заметки без автора и даты." in full_text
+
+
+def test_render_fb2_document_date_is_creation_date(semantic_article) -> None:
+    xml = render_fb2(semantic_article, document_date=date(2026, 1, 2))
+    root = parse_fb2(xml)
+    title_date = root.find("./fb:description/fb:title-info/fb:date", namespaces=NS)
+    assert title_date is not None
+    assert title_date.get("value") == "2025-03-02"
+    assert title_date.text == "2 марта 2025"
+    doc_date = root.find("./fb:description/fb:document-info/fb:date", namespaces=NS)
+    assert doc_date is not None
+    assert doc_date.get("value") == "2026-01-02"
+    assert doc_date.text == "2026-01-02"
+
+
+def test_semantic_article_structure_and_inline_markup(semantic_xml: str, semantic_root) -> None:
+    assert semantic_root.tag == f"{{{FB2_NS}}}FictionBook"
+    sections = semantic_root.xpath("./fb:body/fb:section", namespaces=NS)
+    assert [
+        normalize_text("".join(section.xpath("./fb:title//text()", namespaces=NS)))
+        for section in sections
+    ] == ["", "Подготовка", "Запуск"]
+    intro_section = sections[0]
+    assert intro_section.find("fb:title", namespaces=NS) is None
+
+    first_paragraph = intro_section.xpath("./fb:p[1]", namespaces=NS)[0]
+    assert first_paragraph.find("fb:strong", namespaces=NS).text == "важным"
+    assert first_paragraph.find("fb:emphasis", namespaces=NS).text == "курсивом"
+    assert first_paragraph.find("fb:code", namespaces=NS).text == "inline_code()"
+    links = first_paragraph.findall("fb:a", namespaces=NS)
+    assert [
+        (link.get(f"{{{XLINK_NS}}}href"), "".join(link.itertext())) for link in links
+    ] == [
+        ("https://example.com/spec", "ссылкой на спецификацию"),
+        ("https://example.com/relative/path", "относительная ссылка"),
+    ]
+    # Anchor-only links are kept as text and do not become broken #refs.
+    assert "якорь" in "".join(first_paragraph.itertext())
+    all_hrefs = semantic_root.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert all(not href.startswith("#") for href in all_hrefs)
+
+    image_text_paragraph = intro_section.xpath("./fb:p[2]", namespaces=NS)[0]
+    assert "".join(image_text_paragraph.itertext()) == "Текст до и после картинки."
+
+    first_section = sections[1]
+    subtitles = [
+        "".join(element.itertext())
+        for element in first_section.xpath("./fb:subtitle", namespaces=NS)
+    ]
+    assert subtitles == ["Проверка окружения"]
+
+    body_paragraphs = [
+        "".join(element.itertext()) for element in first_section.xpath("./fb:p", namespaces=NS)
+    ]
+    assert "• Первый пункт со strong" in body_paragraphs
+    assert "• Второй пункт" in body_paragraphs
+    assert "  • Вложенный пункт" in body_paragraphs
+    assert "3. Третий" in body_paragraphs
+    assert "4. Четвёртый с ссылкой" in body_paragraphs
+    ordered_link_paragraph = next(
+        paragraph
+        for paragraph in first_section.xpath("./fb:p", namespaces=NS)
+        if "".join(paragraph.itertext()).startswith("4. Четвёртый")
+    )
+    assert ordered_link_paragraph.find("fb:a", namespaces=NS).get(
+        f"{{{XLINK_NS}}}href"
+    ) == "https://example.org/list"
+    nested_strong_paragraph = next(
+        paragraph
+        for paragraph in first_section.xpath("./fb:p", namespaces=NS)
+        if "".join(paragraph.itertext()) == "• Первый пункт со strong"
+    )
+    assert nested_strong_paragraph.find("fb:strong", namespaces=NS).text == "strong"
+
+    second_section = sections[2]
+    code_element = second_section.find("./fb:p/fb:code", namespaces=NS)
+    assert code_element is not None
+    assert code_element.text == 'def deploy():\n    print("go")'
+    blockquote_paragraph = second_section.xpath(
+        "./fb:p[contains(., 'Цитата с')]", namespaces=NS
+    )
+    assert len(blockquote_paragraph) == 1
+    assert blockquote_paragraph[0].find("fb:emphasis", namespaces=NS).text == "курсивом"
+    table_paragraphs = [
+        "".join(element.itertext())
+        for element in second_section.xpath("./fb:p", namespaces=NS)
+    ]
+    assert "Шаг | Время" in table_paragraphs
+    assert "Сборка | 5 мин" in table_paragraphs
+
+
+def test_semantic_article_excludes_site_chrome(semantic_xml: str, semantic_root) -> None:
+    full_text = "".join(semantic_root.itertext())
+    for forbidden in (
+        "Главное меню сайта",
+        "Логотип сайта",
+        "Аватар автора",
+        "Рекламный блок",
+        "Футер статьи",
+        "Все права защищены",
+        "© 2026",
+    ):
+        assert forbidden not in full_text
+    body_text = normalize_text(
+        "".join(semantic_root.xpath("./fb:body//text()", namespaces=NS))
+    )
+    for forbidden in ("Автор: Иван Петров", "2 марта 2025"):
+        assert forbidden not in body_text
+    assert semantic_root.xpath(".//fb:image | .//fb:binary | .//fb:img", namespaces=NS) == []
+
+
+def test_semantic_fb2_valid_against_xsd(semantic_xml: str) -> None:
+    validate_against_xsd(semantic_xml)
+
+
+def test_generic_extraction_keeps_blocks_with_ambiguous_classes() -> None:
+    html = (
+        "<html><head><title>Статья</title></head><body><main><article>"
+        "<h1>Заголовок статьи</h1>"
+        "<p>Первый абзац статьи.</p>"
+        "<div class='date'>Содержательный блок с классом date.</div>"
+        "<p class='share'>Содержательный блок с классом share.</p>"
+        "<div class='tags'>Содержательный блок с классом tags.</div>"
+        "<nav>Меню сайта</nav>"
+        "<footer>Подвал сайта</footer>"
+        "<div role='navigation'>Навигация по роли</div>"
+        "</article></main></body></html>"
+    )
+    article = extract_article(html, "https://example.com/article")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    full_text = normalize_text("".join(parse_fb2(xml).itertext()))
+    for expected in (
+        "Первый абзац статьи.",
+        "Содержательный блок с классом date.",
+        "Содержательный блок с классом share.",
+        "Содержательный блок с классом tags.",
+    ):
+        assert expected in full_text
+    for forbidden in ("Меню сайта", "Подвал сайта", "Навигация по роли"):
+        assert forbidden not in full_text
+
+
+def test_generic_extraction_keeps_content_in_article_header() -> None:
+    html = (
+        "<html><head><title>Статья</title></head><body><article>"
+        "<header><h2>Подзаголовок раздела</h2>"
+        "<p>Лид-абзац статьи.</p></header>"
+        "<p>Основной текст.</p>"
+        "</article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/article")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert fb2_body_block_lines(root) == [
+        "Статья",
+        "Подзаголовок раздела",
+        "Лид-абзац статьи.",
+        "Основной текст.",
+    ]
+
+
+def test_generic_extraction_excludes_service_blocks_but_keeps_ambiguous_classes() -> None:
+    html = (
+        "<html><head><title>Статья</title></head><body><main><article>"
+        "<h1>Заголовок статьи</h1>"
+        "<p>Основной текст статьи.</p>"
+        "<div class='comments'>Комментарий читателя</div>"
+        "<div class='advertisement'>Рекламный блок</div>"
+        "<div class='newsletter'>Подпишитесь на рассылку</div>"
+        "<div class='breadcrumbs'>Главная / Блог / Статья</div>"
+        "<p class='byline'>Автор: Иван Петров</p>"
+        "<div class='date'>Содержательный блок с классом date.</div>"
+        "<p class='share'>Содержательный блок с классом share.</p>"
+        "<div class='tags'>Содержательный блок с классом tags.</div>"
+        "</article></main></body></html>"
+    )
+    article = extract_article(html, "https://example.com/article")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    body_text = normalize_text(
+        "".join(root.xpath("./fb:body//text()", namespaces=NS))
+    )
+    for expected in (
+        "Основной текст статьи.",
+        "Содержательный блок с классом date.",
+        "Содержательный блок с классом share.",
+        "Содержательный блок с классом tags.",
+    ):
+        assert expected in body_text
+    for forbidden in (
+        "Комментарий читателя",
+        "Рекламный блок",
+        "Подпишитесь на рассылку",
+        "Главная / Блог / Статья",
+        "Автор: Иван Петров",
+    ):
+        assert forbidden not in body_text
+
+
+@pytest.mark.parametrize(
+    ("raw_author", "expected"),
+    [
+        ("Byron Smith", "Byron Smith"),
+        ("By: Jane Smith", "Jane Smith"),
+        ("by Jane Smith", "Jane Smith"),
+        ("Author: Jane Smith", "Jane Smith"),
+        ("Автор: Иван Петров", "Иван Петров"),
+        ("Authoritative Guide", "Authoritative Guide"),
+    ],
+)
+def test_author_prefix_requires_word_boundary(
+    raw_author: str, expected: str
+) -> None:
+    html = (
+        "<html><head>"
+        f'<meta name="author" content="{html_escape(raw_author)}">'
+        "</head><body><article><h1>Заголовок</h1>"
+        "<p>Текст статьи.</p></article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/article")
+    assert article.author == expected
+
+
+# ---------------------------------------------------------------------------
+# Extraction failures
+
+
+def test_extract_rejects_page_without_article_container() -> None:
+    html = (
+        "<html><body><nav>Меню сайта</nav>"
+        "<div class='content'><p>Текст вне контейнера статьи.</p></div>"
+        "<footer>Подвал сайта</footer></body></html>"
+    )
+    with pytest.raises(ExtractionError, match="основной контент"):
+        extract_article(html, "https://example.com/page")
+
+
+def test_extract_rejects_article_without_text() -> None:
+    html = "<html><body><article><h1>Заголовок</h1><nav>Меню</nav></article></body></html>"
+    with pytest.raises(ExtractionError, match="текстового содержимого"):
+        extract_article(html, "https://example.com/page")
+
+
+def test_extract_rejects_article_without_title() -> None:
+    html = "<html><body><article><nav>Меню</nav></article></body></html>"
+    with pytest.raises(ExtractionError, match="заголовок"):
+        extract_article(html, "https://example.com/page")
+
+
+def test_extract_rejects_tilda_page_without_content() -> None:
+    html = (
+        "<html><body><div id='allrecords'>"
+        "<div class='r t-rec' id='rec1'><nav>Меню</nav></div>"
+        "<div class='r t-rec' id='rec2'><div class='t396'>Подвал</div></div>"
+        "</div></body></html>"
+    )
+    with pytest.raises(ExtractionError):
+        extract_article(html, "https://example.com/page")
+
+
+def test_extract_rejects_empty_html() -> None:
+    with pytest.raises(ExtractionError, match="пустой"):
+        extract_article("   \n", "https://example.com/page")
+
+
+def test_tilda_fallback_uses_only_content_records() -> None:
+    html = (
+        "<html><head><title>Статья</title></head><body>"
+        "<div id='allrecords'>"
+        "<div class='r t-rec' id='rec1'><div class='t-text'><p>Это статья.</p></div></div>"
+        "<div class='r t-rec' id='rec2'><div class='t-text'>Опубликовано 14 декабря 2026</div></div>"
+        "<div class='r t-rec' id='rec3'><div class='t185'><div class='t-text'>Реклама</div></div></div>"
+        "</div></body></html>"
+    )
+    article = extract_article(html, "https://example.com/article")
+    assert article.title == "Статья"
+    assert article.published == date(2026, 12, 14)
+    assert len(article.blocks) == 1
+    assert article.blocks[0].inlines[0].text == "Это статья."
