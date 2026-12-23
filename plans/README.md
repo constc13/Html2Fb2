@@ -14,4 +14,5 @@
 
 | # | План | Статус |
 |---|------|--------|
-| 0001 | [Конвертация статьи Pytex из `In/` в FB2](0001-convert-pytex-article.md) | todo |
+| 0001 | [Конвертация статьи Pytex из `In/` в FB2](0001-convert-pytex-article.md) | done |
+| 0002 | [Устранение замечаний ревью конвертера](0002-review-remediations.md) | todo |
