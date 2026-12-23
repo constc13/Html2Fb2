@@ -26,3 +26,4 @@
 | 0010 | [Адаптация глобальных скиллов mr и mr-full под GitHub](0010-github-mr-skills.md) | done |
 | 0011 | [Устранение замечаний аудита репозитория](0011-audit-remediation.md) | done |
 | 0012 | [Включение CI в GitHub Actions](0012-github-actions-ci.md) | done |
+| 0013 | [Закрытие остаточных follow-up](0013-residual-followups.md) | todo |
