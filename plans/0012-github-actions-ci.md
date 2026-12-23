@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-23
-- **Статус:** todo
+- **Статус:** done
 - **Remote:** `constc13/Html2Fb2`
 - **Целевая ветка:** `main`
 
@@ -73,3 +73,17 @@
 
 Linux/macOS matrix, публикация в PyPI, deployment, секреты и изменение
 видимости/тарифа GitHub.
+
+## Результат
+
+- Добавлен `.github/workflows/ci.yml`: тесты на `pull_request` и `push` в
+  `main`, job `tests` на `windows-latest`, Python 3.13, `uv sync --locked` и
+  `uv run pytest -q`, `permissions: contents: read`, без секретов.
+- Actions обновлены до node24-версий: `actions/checkout@v7`,
+  `actions/setup-python@v7`, `astral-sh/setup-uv@v10.4.2`.
+- Первый прогон CI на PR #2 зелёный; после слияния прогон на `main` тоже
+  зелёный. Ветка `ci/github-actions` удалена.
+- Required check для `main` не настроен: приватный репозиторий на GitHub Free
+  требует Pro для branch protection. CI работает, но не блокирует merge.
+- Follow-up (minor): закрепить actions по SHA, зафиксировать версию `uv`,
+  добавить `--locked` к `uv run`, решить вопрос кэша и `concurrency`.
