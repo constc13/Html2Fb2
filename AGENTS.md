@@ -23,6 +23,8 @@ HTML → FB2 converter. Python 3.13, uv, src-layout.
 - UTF-8 everywhere.
 - Never commit `In/`, `Out/` or `init.txt`.
 - Keep changes small and consistent with the existing style.
+- Plans live in `plans/`, named `NNNN-short-name.md` and numbered
+  sequentially from `0001` (see `plans/README.md`).
 
 ## Docs (karpathy-docs schema)
 
