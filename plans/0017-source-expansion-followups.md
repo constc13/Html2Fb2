@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-23
-- **Статус:** in-progress
+- **Статус:** done
 - **Remote:** `constc13/Html2Fb2`
 - **Основание:** раздел «Остаточные замечания / follow-up» в `HANDOFF.md`
   после доставки плана 0016 (PR #11, `e52e959`)
@@ -152,3 +152,37 @@
 - Redirect-механика предсуществующих одиночных загрузок и `_build_book`.
 - Аутентификация к GitHub API и workarounds rate limit выше ясной ошибки.
 - Рендеринг изображений внутри ASCII-таблиц (вне FB2-модели таблиц).
+
+## Результат
+
+- Реализовано в PR #13 (rebase-merge `f384aed`): ручной redirect-цикл
+  `_CrawlSession` (`follow_redirects=False`, проверка схемы/хоста до каждого
+  hop, пауза на hop, максимум 5 переходов, `303 → GET`), README discovery
+  через GitHub API (быстрый путь main→master без изменений по запросам, один
+  `GET api.github.com/repos/<owner>/<repo>/readme` при двух 404, `ref` из
+  query-параметра `url`/`_links.self` с поддержкой веток со слэшем, `path`
+  из метаданных с валидацией против traversal, `download_url` — перекрёстная
+  проверка и фолбэк), табличные `Image` не скачиваются при `--images`
+  (alt в ASCII, 0 `<binary>`).
+- Кросс-хост redirect на путях страниц и API даёт `_CrossHostRedirectError`
+  исходного типа → graceful-заметка + warning; HTTP-запрос на неразрешённый
+  хост не отправляется вовсе (журнал MockTransport).
+- Уточнения по ходу реализации (зафиксированы в тексте плана): критерий
+  «≤3 GET» переформулирован как ≤3 probe-запроса обнаружения плюс штатная
+  загрузка README; `_parse_github_doc_link` научился разбирать ref со
+  слэшами (иначе связанные документы для `feature/x` не резолвились).
+- Проверки: `uv run --no-sync pytest -q` → 235 passed, 1 skipped (+19 тестов,
+  все офлайн через `httpx.MockTransport`); CI `tests` + `posix` зелёные;
+  байт-совместимость дефолтного пути против `98e9934` подтверждена хешами;
+  live: `github.com/justxor/Harness_ru` — README за 1 GET без API (XSD
+  VALID), `habr.com/ru/articles/1076594/ --crawl --images` — XSD VALID,
+  реальный ответ `api.github.com/.../readme` сверен с парсером.
+- Sparring: Coder `opencode-go/deepseek-v4.1-flash` ×2 итерации; Reviewer
+  `opencode-go/minimax-m3.1-flash` — раунд 1 `ACCEPT` (6 minor), два
+  кодовых minor (тип cross-host redirect для API, ref со слэшем) закрыты
+  итерацией 2 и гейт-пробами 5/5.
+- Остаточные follow-ups (приняты, в `HANDOFF.md`): дедуп `fetch_bytes`/
+  `fetch_text` при декомпозиции (план 0018); сид `--crawl` по URL вне
+  Habr/GitHub остаётся на предсуществующем одиночном загрузчике с
+  `follow_redirects=True` (вне объёма плана); rate limit анонимного API —
+  текстовая `FetchError`.
