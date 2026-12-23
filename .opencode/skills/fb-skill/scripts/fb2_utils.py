@@ -78,6 +78,17 @@ def extract_fb2_from_zip(zip_path, target_dir=None):
                     out_path = f"{base}_{n}{ext}"
                     n += 1
                     continue
+                except PermissionError:
+                    # On Windows open("xb") on a directory raises PermissionError
+                    # (POSIX raises IsADirectoryError). Only treat it as an occupied
+                    # name when the path really is a directory; a genuine permission
+                    # failure (e.g. read-only parent) must propagate, not loop.
+                    if not os.path.isdir(out_path):
+                        raise
+                    occupied.add(_path_key(out_path))
+                    out_path = f"{base}_{n}{ext}"
+                    n += 1
+                    continue
                 occupied.add(_path_key(out_path))
                 break
             try:

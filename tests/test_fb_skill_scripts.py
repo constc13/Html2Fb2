@@ -118,6 +118,53 @@ def test_extract_fb2_from_zip_existing_directory_named_like_member(tmp_path):
     assert not (target_dir / "book.fb2").is_file()
 
 
+def test_extract_fb2_from_zip_windows_directory_race(monkeypatch, tmp_path):
+    zip_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("book.fb2", b"data")
+
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+
+    real_open = open
+    state = {"raced": False}
+
+    def racing_open(file, mode="r", *args, **kwargs):
+        # Windows raises PermissionError (not FileExistsError/IsADirectoryError)
+        # when "xb" hits a directory created after the pre-scan.
+        if mode == "xb" and not state["raced"]:
+            (target_dir / "book.fb2").mkdir()
+            state["raced"] = True
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(fb2_utils, "open", racing_open, raising=False)
+    extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
+
+    assert [Path(path).name for path, _ in extracted] == ["book_1.fb2"]
+    assert Path(extracted[0][0]).read_bytes() == b"data"
+    assert (target_dir / "book.fb2").is_dir()
+
+
+def test_extract_fb2_from_zip_permission_error_without_directory_propagates(monkeypatch, tmp_path):
+    zip_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("book.fb2", b"data")
+
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+
+    def denied_open(file, mode="r", *args, **kwargs):
+        if mode == "xb":
+            raise PermissionError(13, "Permission denied", str(file))
+        return open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(fb2_utils, "open", denied_open, raising=False)
+
+    with pytest.raises(PermissionError):
+        fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
+
+
 def test_extract_fb2_from_zip_case_only_names_get_suffixed(tmp_path):
     zip_path = tmp_path / "archive.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
