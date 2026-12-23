@@ -583,7 +583,31 @@ def test_habr_book_rejects_gap_in_parts() -> None:
     assert str(exc_info.value) == (
         "Список частей неполный или с пропусками: отсутствует часть 2"
     )
-    assert PART3_URL in records
+    assert PART3_URL not in records
+    assert CANONICAL3_URL not in records
+
+
+def test_habr_book_rejects_excessive_part_number() -> None:
+    part1_html = load_fixture("habr_part1.html").replace(
+        "Часть 3. Сужение типов</a>",
+        "Часть 1000000000. Сужение типов</a>",
+        1,
+    )
+    with pytest.raises(ExtractionError, match="Слишком большой номер части"):
+        extract_article(part1_html, PART1_URL)
+
+    part1_title_html = load_fixture("habr_part1.html").replace(
+        "<span>Карманная книга по TypeScript. Часть 1. Основы</span>",
+        "<span>Карманная книга по TypeScript. Часть 1000000000. Основы</span>",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_title_html})
+    ) as client:
+        with pytest.raises(ExtractionError, match="Слишком большой номер части"):
+            html_to_fb2(PART1_URL, client=client)
+    assert not any("700002" in url or "700003" in url for url in records)
 
 
 def test_habr_book_rejects_conflicting_part_links() -> None:

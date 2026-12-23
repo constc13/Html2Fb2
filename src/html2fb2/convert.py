@@ -72,6 +72,14 @@ class OutputError(ConversionError):
 # Source loading
 
 
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s?#]*@")
+
+
+def _display_url(value: str) -> str:
+    """Return a URL without credentials safe for messages and FB2 output."""
+    return _URL_USERINFO_RE.sub(r"\1", value)
+
+
 def _split_http_url(value: str) -> SplitResult | None:
     """Return parsed URL parts for a valid HTTP(S) URL, or None if invalid."""
     value = value.strip()
@@ -161,22 +169,27 @@ def read_url_file(path: str | Path) -> str:
             pass
         if scheme and scheme not in ("http", "https"):
             raise SourceError(
-                f"В файле {file_path} указан неподдерживаемый URL (нужен http или https): {url_value}"
+                f"В файле {file_path} указан неподдерживаемый URL (нужен http или https): "
+                f"{_display_url(url_value)}"
             )
-        raise SourceError(f"В файле {file_path} указан некорректный URL: {url_value}")
+        raise SourceError(
+            f"В файле {file_path} указан некорректный URL: {_display_url(url_value)}"
+        )
     return url_value
 
 
-def fetch_html(
+def _fetch_html_document(
     url: str,
     *,
     timeout: float = DEFAULT_TIMEOUT,
     client: httpx.Client | None = None,
-) -> str:
-    """Download an HTML page with timeout and HTTP status checks."""
+) -> tuple[str, str]:
+    """Download an HTML page and return (html, final_url)."""
+    display_url = _display_url(url)
     if not is_http_url(url):
         raise SourceError(
-            f"Поддерживаются только корректные HTTP(S)-URL с валидным хостом и портом: {url}"
+            "Поддерживаются только корректные HTTP(S)-URL с валидным хостом и портом: "
+            f"{display_url}"
         )
 
     headers = {
@@ -185,7 +198,7 @@ def fetch_html(
         "Accept-Language": "ru,en;q=0.8",
     }
 
-    def request(http_client: httpx.Client) -> str:
+    def request(http_client: httpx.Client) -> tuple[str, str]:
         try:
             response = http_client.get(
                 url,
@@ -195,29 +208,73 @@ def fetch_html(
             )
         except httpx.TimeoutException as exc:
             raise FetchError(
-                f"Не удалось загрузить {url}: превышен таймаут ({timeout:g} с)"
+                f"Не удалось загрузить {display_url}: превышен таймаут ({timeout:g} с)"
             ) from exc
         except httpx.InvalidURL as exc:
-            raise FetchError(f"Некорректный URL {url}: {exc}") from exc
+            raise FetchError(
+                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
+            ) from exc
         except (UnicodeError, ValueError) as exc:
-            raise FetchError(f"Некорректный URL {url}: {exc}") from exc
+            raise FetchError(
+                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
+            ) from exc
         except httpx.HTTPError as exc:
-            raise FetchError(f"Не удалось загрузить {url}: {exc}") from exc
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: {_display_url(str(exc))}"
+            ) from exc
 
         if not (200 <= response.status_code < 300):
             reason = f" {response.reason_phrase}" if response.reason_phrase else ""
             raise FetchError(
-                f"Не удалось загрузить {url}: сервер вернул HTTP {response.status_code}{reason}"
+                f"Не удалось загрузить {display_url}: сервер вернул "
+                f"HTTP {response.status_code}{reason}"
             )
         text = response.text
         if not text.strip():
-            raise FetchError(f"Не удалось загрузить {url}: получен пустой HTML")
-        return text
+            raise FetchError(f"Не удалось загрузить {display_url}: получен пустой HTML")
+        final_url = _display_url(str(response.url)) if response.history else display_url
+        return text, final_url
 
     if client is not None:
         return request(client)
     with httpx.Client(follow_redirects=True, timeout=timeout) as http_client:
         return request(http_client)
+
+
+class _FetchedHtml(str):
+    """Downloaded HTML text carrying the final URL after redirects."""
+
+    final_url: str
+
+    def __new__(cls, text: str, final_url: str) -> _FetchedHtml:
+        instance = super().__new__(cls, text)
+        instance.final_url = final_url
+        return instance
+
+
+def fetch_html(
+    url: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    client: httpx.Client | None = None,
+) -> str:
+    """Download an HTML page with timeout and HTTP status checks."""
+    text, final_url = _fetch_html_document(url, timeout=timeout, client=client)
+    return _FetchedHtml(text, final_url)
+
+
+def _fetch_html_with_final_url(
+    url: str,
+    *,
+    timeout: float,
+    client: httpx.Client | None,
+) -> tuple[str, str]:
+    """Fetch a URL through fetch_html, preserving redirects and test seams."""
+    html = fetch_html(url, timeout=timeout, client=client)
+    final_url = getattr(html, "final_url", None)
+    if not isinstance(final_url, str):
+        final_url = _display_url(url)
+    return html, final_url
 
 
 def _load_source_html(
@@ -235,9 +292,9 @@ def _load_source_html(
         if not is_http_url(raw_source):
             raise SourceError(
                 "Поддерживаются только корректные HTTP(S)-URL с валидным хостом и портом: "
-                f"{raw_source}"
+                f"{_display_url(raw_source)}"
             )
-        return fetch_html(raw_source, timeout=timeout, client=client), raw_source
+        return _fetch_html_with_final_url(raw_source, timeout=timeout, client=client)
 
     path = Path(raw_source)
     suffix = path.suffix.lower()
@@ -246,7 +303,7 @@ def _load_source_html(
             raise SourceError(f"Источник не является файлом: {path}")
         if suffix == ".url":
             url = read_url_file(path)
-            return fetch_html(url, timeout=timeout, client=client), url
+            return _fetch_html_with_final_url(url, timeout=timeout, client=client)
         if suffix in (".html", ".htm"):
             try:
                 html = path.read_text(encoding="utf-8-sig")
@@ -260,7 +317,8 @@ def _load_source_html(
     if suffix == ".url" or "/" in raw_source or "\\" in raw_source or re.match(r"^[A-Za-z]:", raw_source):
         raise SourceError(f"Файл не найден: {path}")
     raise SourceError(
-        f"Некорректный источник {raw_source!r}: ожидается путь к .url-файлу или HTTP(S)-URL"
+        f"Некорректный источник {_display_url(raw_source)!r}: "
+        "ожидается путь к .url-файлу или HTTP(S)-URL"
     )
 
 
@@ -707,7 +765,7 @@ def _resolve_link(href: str, base_url: str) -> str | None:
         return None
     scheme = parts.scheme.lower()
     if scheme in ("http", "https") and parts.netloc:
-        return resolved
+        return _display_url(resolved)
     if scheme == "mailto":
         return resolved
     return None
@@ -837,12 +895,16 @@ def _int_attr(tag: Tag, name: str) -> int:
         value = int(str(tag.get(name, "1")).strip())
     except ValueError:
         return 1
-    return value if value > 0 else 1
+    if value <= 0:
+        return 1
+    return min(value, TABLE_MAX_SPAN)
 
 
 def _extract_table(table: Tag, *, base_url: str) -> TableBlock | None:
     rows: list[TableRow] = []
     for row in table.find_all("tr"):
+        if row.find_parent("table") is not table:
+            continue
         cells: list[TableCell] = []
         for cell in row.find_all(["th", "td"], recursive=False):
             inlines = _normalize_inlines(
@@ -1017,11 +1079,11 @@ def _canonical_url(soup: BeautifulSoup, source_url: str) -> str:
         if any(str(value).lower() == "canonical" for value in rels):
             href = str(link.get("href") or "").strip()
             if is_http_url(href):
-                return href
+                return _display_url(href)
     og_url = _find_meta(soup, "og:url")
     if og_url and is_http_url(og_url):
-        return og_url
-    return source_url
+        return _display_url(og_url)
+    return _display_url(source_url)
 
 
 def _detect_language(soup: BeautifulSoup) -> str:
@@ -1151,8 +1213,8 @@ def _parse_part_label(text: str) -> tuple[int, str] | None:
     match = _HABR_PART_LABEL_RE.match(_normalize_space(text))
     if match is None:
         return None
-    part = int(match.group(1))
-    if part < 1:
+    part = _parse_part_number(match.group(1))
+    if part is None:
         return None
     return part, match.group(2).strip()
 
@@ -1161,8 +1223,8 @@ def _parse_part_title(title: str) -> tuple[int, str] | None:
     match = _HABR_PART_TITLE_RE.search(_normalize_space(title))
     if match is None:
         return None
-    part = int(match.group(1))
-    if part < 1:
+    part = _parse_part_number(match.group(1))
+    if part is None:
         return None
     return part, match.group(2).strip()
 
@@ -1193,6 +1255,22 @@ def _is_other_parts_caption_text(text: str) -> bool:
 
 
 _NESTED_CAPTION_CONTAINERS = ("li", "ul", "ol", "table", "pre")
+
+_MAX_HABR_PART = 1000
+
+
+def _parse_part_number(raw: str) -> int | None:
+    normalized = raw.lstrip("0") or "0"
+    if len(normalized) > len(str(_MAX_HABR_PART)):
+        raise ExtractionError(f"Слишком большой номер части: {normalized[:16]}…")
+    part = int(normalized)
+    if part > _MAX_HABR_PART:
+        raise ExtractionError(
+            f"Слишком большой номер части: {part} (максимум {_MAX_HABR_PART})"
+        )
+    if part < 1:
+        return None
+    return part
 
 
 def _body_has_other_parts_caption(body: Tag) -> bool:
@@ -1754,21 +1832,46 @@ def _clean_chapter_blocks(
 def _check_chapter_matches(
     article: Article, expected_part: int, expected_title: str, url: str
 ) -> None:
+    display_url = _display_url(url)
     parsed = _parse_part_title(article.title)
     if parsed is None:
         raise ExtractionError(
-            f"Не удалось определить номер части в заголовке {article.title!r}: {url}"
+            f"Не удалось определить номер части в заголовке {article.title!r}: {display_url}"
         )
     part, title = parsed
     if part != expected_part:
         raise ExtractionError(
-            f"Загружена часть {part} вместо ожидаемой части {expected_part}: {url}"
+            f"Загружена часть {part} вместо ожидаемой части {expected_part}: {display_url}"
         )
     if not _same_heading_text(title, expected_title):
         raise ExtractionError(
             f"Заголовок части {part} {title!r} не совпадает с ожидаемым "
-            f"{expected_title!r}: {url}"
+            f"{expected_title!r}: {display_url}"
         )
+
+
+def _missing_parts(parts: set[int]) -> list[int]:
+    missing: list[int] = []
+    expected = 1
+    for part in sorted(parts):
+        while expected < part:
+            missing.append(expected)
+            expected += 1
+        expected = part + 1
+    return missing
+
+
+def _raise_part_gap(missing: list[int]) -> None:
+    missing_text = ", ".join(str(part) for part in missing)
+    if len(missing) == 1:
+        raise ExtractionError(
+            f"Список частей неполный или с пропусками: отсутствует часть "
+            f"{missing_text}"
+        )
+    raise ExtractionError(
+        f"Список частей неполный или с пропусками: отсутствуют части "
+        f"{missing_text}"
+    )
 
 
 def _build_book(
@@ -1839,12 +1942,20 @@ def _build_book(
                 source_article.source_url,
             )
 
+    planned_parts = {source_part}
+    planned_parts.update(ref.part for ref in refs)
+    missing = _missing_parts(planned_parts)
+    if missing:
+        _raise_part_gap(missing)
+
     articles_by_part: dict[int, Article] = {source_part: source_article}
     for ref in sorted(refs, key=lambda item: item.part):
         if ref.part in articles_by_part:
             continue
-        html = fetch_html(ref.url, timeout=timeout, client=client)
-        chapter = extract_article(html, ref.url)
+        html, final_url = _fetch_html_with_final_url(
+            ref.url, timeout=timeout, client=client
+        )
+        chapter = extract_article(html, final_url)
         _check_chapter_matches(chapter, ref.part, ref.title, ref.url)
         loaded_ref = _parse_habr_article_url(chapter.source_url)
         if loaded_ref is not None and _article_key(
@@ -1852,25 +1963,11 @@ def _build_book(
         ) != _article_key(ref.blog, ref.article_id):
             raise ExtractionError(
                 f"Загруженная статья не совпадает со ссылкой на часть "
-                f"{ref.part}: {ref.url}"
+                f"{ref.part}: {_display_url(ref.url)}"
             )
         articles_by_part[ref.part] = chapter
 
     parts = sorted(articles_by_part)
-    max_part = parts[-1] if parts else 0
-    expected_parts = list(range(1, max_part + 1))
-    if parts != expected_parts:
-        missing = [part for part in expected_parts if part not in articles_by_part]
-        missing_text = ", ".join(str(part) for part in missing)
-        if len(missing) == 1:
-            raise ExtractionError(
-                f"Список частей неполный или с пропусками: отсутствует часть "
-                f"{missing_text}"
-            )
-        raise ExtractionError(
-            f"Список частей неполный или с пропусками: отсутствуют части "
-            f"{missing_text}"
-        )
 
     # part -> (blog, article_id) of the chapter that is actually included.
     # Navigation links are localized only when they address one of these
@@ -2304,6 +2401,7 @@ def _pad_text(text: str, width: int) -> str:
 
 
 TABLE_MAX_WIDTH = 92
+TABLE_MAX_SPAN = 100
 _TABLE_SEPARATOR = " | "
 _TABLE_SEP_WIDTH = len(_TABLE_SEPARATOR)
 
@@ -2531,6 +2629,7 @@ def _add_document_info(
     title: str,
     document_date: date | None,
 ) -> None:
+    source_url = _display_url(source_url)
     document_info = etree.SubElement(description, _qn("document-info"))
     doc_author = etree.SubElement(document_info, _qn("author"))
     etree.SubElement(doc_author, _qn("nickname")).text = "html2fb2"

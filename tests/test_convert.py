@@ -10,6 +10,7 @@ from html2fb2 import __version__
 from html2fb2.cli import build_parser
 from html2fb2.convert import (
     FB2_NS,
+    XLINK_NS,
     ExtractionError,
     FetchError,
     SourceError,
@@ -142,6 +143,93 @@ def test_fetch_html_follows_redirects() -> None:
         html = fetch_html("https://example.com/old", client=client)
     assert html == "<html><body>ok</body></html>"
     assert seen == ["https://example.com/old", "https://example.com/new"]
+
+
+def test_html_to_fb2_uses_final_redirect_url_as_base_and_src_url() -> None:
+    page = (
+        "<html><head><title>Гид</title></head><body><article>"
+        "<h1>Гид</h1>"
+        "<p>Текст со ссылкой <a href='related'>рядом</a>.</p>"
+        "</article></body></html>"
+    )
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen.append(url)
+        if url == "https://example.com/legacy/start":
+            return httpx.Response(
+                301,
+                headers={"location": "/articles/guides/current/"},
+                request=request,
+            )
+        if url == "https://example.com/articles/guides/current/":
+            return httpx.Response(
+                200,
+                text=page,
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        xml = html_to_fb2("https://example.com/legacy/start", client=client)
+
+    root = etree.fromstring(xml.encode("utf-8"))
+    ns = {"fb": FB2_NS, "xlink": XLINK_NS}
+    assert root.findtext(".//fb:src-url", namespaces=ns) == (
+        "https://example.com/articles/guides/current/"
+    )
+    hrefs = root.xpath(".//fb:a/@xlink:href", namespaces=ns)
+    assert hrefs == ["https://example.com/articles/guides/current/related"]
+    assert seen == [
+        "https://example.com/legacy/start",
+        "https://example.com/articles/guides/current/",
+    ]
+
+
+def test_url_credentials_never_leak_into_errors_or_fb2() -> None:
+    secret_url = "https://reader:very-secret@example.com/article"
+    page = (
+        "<html><head><title>Статья</title></head><body><article>"
+        "<h1>Статья</h1><p>Текст со ссылкой <a href='next'>далее</a>.</p>"
+        "</article></body></html>"
+    )
+
+    def error_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="unavailable", request=request)
+
+    with make_client(error_handler) as client:
+        with pytest.raises(FetchError) as exc_info:
+            fetch_html(secret_url, client=client)
+    assert "very-secret" not in str(exc_info.value)
+    assert "https://example.com/article" in str(exc_info.value)
+
+    invalid_secret_url = "https://reader:very-secret@example.com:99999/article"
+    with pytest.raises(SourceError) as exc_info:
+        fetch_html(invalid_secret_url)
+    assert "very-secret" not in str(exc_info.value)
+
+    def page_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=page,
+            headers={"content-type": "text/html; charset=utf-8"},
+            request=request,
+        )
+
+    with make_client(page_handler) as client:
+        xml = html_to_fb2(secret_url, client=client)
+    assert "very-secret" not in xml
+    root = etree.fromstring(xml.encode("utf-8"))
+    ns = {"fb": FB2_NS, "xlink": XLINK_NS}
+    assert root.findtext(".//fb:src-url", namespaces=ns) == (
+        "https://example.com/article"
+    )
+    assert root.xpath(".//fb:a/@xlink:href", namespaces=ns) == [
+        "https://example.com/next"
+    ]
+    assert "very-secret" not in (root.findtext(".//fb:id", namespaces=ns) or "")
 
 
 def test_fetch_html_http_error() -> None:
