@@ -11,9 +11,11 @@ from lxml import etree
 from html2fb2.convert import (
     FB2_NS,
     NEUTRAL_AUTHOR,
+    TABLE_MAX_SPAN,
     TABLE_MAX_WIDTH,
     XLINK_NS,
     ExtractionError,
+    TableBlock,
     extract_article,
     render_fb2,
 )
@@ -861,3 +863,44 @@ def test_wide_table_wraps_cells_to_page_width() -> None:
     ):
         assert fragment in flattened
     assert len(lines) > 6
+
+
+def test_huge_table_spans_are_capped() -> None:
+    html = (
+        "<html><head><title>Table</title></head><body><article><h1>Table</h1>"
+        "<table>"
+        "<tr><td colspan='100000000' rowspan='100000000'>Huge</td></tr>"
+        "<tr><td>Other</td></tr>"
+        "</table>"
+        "</article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/table")
+    table = next(block for block in article.blocks if isinstance(block, TableBlock))
+    cell = table.rows[0].cells[0]
+    assert cell.colspan == TABLE_MAX_SPAN
+    assert cell.rowspan == TABLE_MAX_SPAN
+
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    lines = parse_fb2(xml).xpath("//fb:p/fb:code/text()", namespaces=NS)
+    assert lines
+    assert len(lines) <= TABLE_MAX_SPAN + 10
+
+
+def test_nested_table_text_is_not_duplicated() -> None:
+    html = (
+        "<html><head><title>Table</title></head><body><article><h1>Table</h1>"
+        "<table>"
+        "<tr><td>Outer <table><tr><td>Inner cell</td></tr></table></td>"
+        "<td>Right</td></tr>"
+        "</table>"
+        "</article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/table")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    body_text = "".join(root.xpath("./fb:body//text()", namespaces=NS))
+    assert body_text.count("Inner cell") == 1
+    assert "Outer" in body_text
+    assert "Right" in body_text

@@ -95,6 +95,8 @@ def check_references(tree):
 
     # Scan for IDs
     for elem in root.iter():
+        if not isinstance(elem.tag, str):
+            continue
         id_val = elem.get("id")
         if id_val:
             local_tag = etree.QName(elem.tag).localname if "}" in elem.tag else elem.tag
@@ -105,6 +107,8 @@ def check_references(tree):
 
     # Scan for references
     for elem in root.iter():
+        if not isinstance(elem.tag, str):
+            continue
         local_tag = etree.QName(elem.tag).localname if "}" in elem.tag else elem.tag
         href = find_xlink_href(elem)
 

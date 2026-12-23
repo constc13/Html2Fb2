@@ -5,7 +5,6 @@ import os
 import sys
 import zipfile
 import tempfile
-from lxml import etree
 
 
 def find_fb2_in_zip(zip_path):
@@ -28,13 +27,23 @@ def extract_fb2_from_zip(zip_path, target_dir=None):
         return []
 
     extracted = []
+    used_paths = set()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for name in fb2_names:
-            # Use just the basename to avoid path traversal issues
-            safe_name = os.path.basename(name)
-            if not safe_name:
-                safe_name = "book.fb2"
-            out_path = os.path.join(target_dir, safe_name)
+            # Use only the final component and sanitize it to keep paths inside
+            # target_dir even for members containing a drive letter.
+            filename = name.replace("\\", "/").rsplit("/", 1)[-1]
+            filename = filename.replace(":", "_").strip()
+            if filename in ("", ".", ".."):
+                filename = "book.fb2"
+            out_path = os.path.join(target_dir, filename)
+            base, ext = os.path.splitext(out_path)
+            n = 1
+            while out_path in used_paths:
+                out_path = f"{base}_{n}{ext}"
+                n += 1
+            used_paths.add(out_path)
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
             with zf.open(name) as src, open(out_path, "wb") as dst:
                 dst.write(src.read())
             extracted.append((out_path, name))
@@ -52,37 +61,6 @@ def is_zip_file(filepath):
             return magic[:2] == b"PK"
     except (IOError, OSError):
         return False
-
-
-def open_fb2(filepath):
-    """Open an FB2 file, extracting from ZIP if needed.
-
-    Returns (etree_tree, actual_path, temp_dir_to_cleanup).
-    If the file is not a ZIP, temp_dir_to_cleanup is None.
-    """
-    temp_dir = None
-    actual_path = filepath
-
-    if is_zip_file(filepath):
-        temp_dir = tempfile.mkdtemp(prefix="fb2_")
-        extracted = extract_fb2_from_zip(filepath, temp_dir)
-        if not extracted:
-            raise ValueError(f"No .fb2 files found in ZIP archive: {filepath}")
-        if len(extracted) > 1:
-            names = [name for _, name in extracted]
-            print(f"WARNING: ZIP contains multiple FB2 files: {names}", file=sys.stderr)
-            print(f"Using first: {names[0]}", file=sys.stderr)
-        actual_path = extracted[0][0]
-
-    try:
-        tree = etree.parse(actual_path)
-    except etree.XMLSyntaxError as e:
-        if temp_dir:
-            import shutil
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
-
-    return tree, actual_path, temp_dir
 
 
 def cleanup_temp(temp_dir):

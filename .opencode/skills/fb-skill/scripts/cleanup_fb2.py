@@ -388,6 +388,21 @@ def read_fb2(path):
     with open(path, "rb") as f:
         return f.read()
 
+def write_atomic(tree, outpath):
+    """Записать дерево в outpath атомарно: temp рядом с целью + os.replace."""
+    outdir = os.path.dirname(os.path.abspath(outpath))
+    fd, tmp = tempfile.mkstemp(prefix=".fb2_", suffix=".tmp", dir=outdir)
+    os.close(fd)
+    try:
+        tree.write(tmp, encoding="utf-8", xml_declaration=True)
+        os.replace(tmp, outpath)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
 def process_file(path, outpath):
     data = read_fb2(path)
     parser = etree.XMLParser(remove_blank_text=False, resolve_entities=False, huge_tree=True)
@@ -405,7 +420,7 @@ def process_file(path, outpath):
     for el in targets:
         handle_element(el, stats)
 
-    tree.write(outpath, encoding="utf-8", xml_declaration=True)
+    write_atomic(tree, outpath)
     return stats
 
 STAT_LABELS = [
