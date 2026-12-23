@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from urllib.parse import SplitResult, unquote, urljoin, urlsplit
@@ -367,6 +367,15 @@ class TableBlock:
 Block = Paragraph | Subtitle | SectionHeading | CodeBlock | ListBlock | TableBlock
 
 
+@dataclass(frozen=True, slots=True)
+class ChapterLink:
+    part: int
+    title: str
+    url: str
+    blog: str
+    article_id: str
+
+
 @dataclass(slots=True)
 class Article:
     title: str
@@ -378,6 +387,17 @@ class Article:
     source_url: str
     annotation: str | None
     blocks: list[Block]
+    chapters: list[ChapterLink] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class Book:
+    title: str
+    authors: list[str]
+    lang: str
+    genre: str
+    source_url: str
+    chapters: list[Article]
 
 
 # ---------------------------------------------------------------------------
@@ -842,7 +862,9 @@ def _extract_table(table: Tag, *, base_url: str) -> TableBlock | None:
     return TableBlock(rows) if rows else None
 
 
-def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
+def _walk_blocks(
+    container: Tag, *, base_url: str, include_h1: bool = False
+) -> list[Block]:
     blocks: list[Block] = []
     inline_buffer: list[Inline] = []
 
@@ -870,6 +892,10 @@ def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
             continue
         if name == "h1":
             flush_inline()
+            if include_h1:
+                heading = _element_text(child)
+                if heading:
+                    blocks.append(SectionHeading(heading))
             continue
         if name == "h2":
             flush_inline()
@@ -888,7 +914,9 @@ def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
         if name == "p":
             flush_inline()
             if _has_block_children(child):
-                blocks.extend(_walk_blocks(child, base_url=base_url))
+                blocks.extend(
+                    _walk_blocks(child, base_url=base_url, include_h1=include_h1)
+                )
                 continue
             inlines = _normalize_inlines(
                 _extract_inlines(child, base_url=base_url, allow_links=True)
@@ -920,7 +948,9 @@ def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
             continue
         if name == "blockquote":
             flush_inline()
-            blocks.extend(_walk_blocks(child, base_url=base_url))
+            blocks.extend(
+                _walk_blocks(child, base_url=base_url, include_h1=include_h1)
+            )
             continue
         if name == "hr":
             flush_inline()
@@ -934,7 +964,9 @@ def _walk_blocks(container: Tag, *, base_url: str) -> list[Block]:
         if name in _CONTAINER_TAGS:
             flush_inline()
             if _has_block_children(child):
-                blocks.extend(_walk_blocks(child, base_url=base_url))
+                blocks.extend(
+                    _walk_blocks(child, base_url=base_url, include_h1=include_h1)
+                )
             else:
                 inlines = _normalize_inlines(
                     _extract_inlines(child, base_url=base_url, allow_links=True)
@@ -1065,6 +1097,486 @@ def _find_annotation_generic(soup: BeautifulSoup) -> str | None:
         if value:
             return value
     return None
+
+
+# ---------------------------------------------------------------------------
+# Habr article extraction and multi-part books
+
+
+_HABR_ARTICLE_PATH_RE = re.compile(
+    r"^/ru/(?:company/(?P<old_blog>[^/]+)/blog|"
+    r"companies/(?P<new_blog>[^/]+)/articles)/(?P<article_id>\d+)/?$"
+)
+_HABR_PART_LABEL_RE = re.compile(
+    r"^Часть\s+(\d+)\s*\.\s*(.+?)\s*$", re.IGNORECASE
+)
+_HABR_PART_TITLE_RE = re.compile(
+    r"(?<!\w)Часть\s+(\d+)\s*\.\s*(.+?)\s*$", re.IGNORECASE
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _HabrArticleRef:
+    blog: str
+    article_id: str
+    canonical_url: str
+
+
+def _parse_habr_article_url(url: str) -> _HabrArticleRef | None:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    if (parts.hostname or "").lower() not in ("habr.com", "www.habr.com"):
+        return None
+    match = _HABR_ARTICLE_PATH_RE.match(parts.path)
+    if match is None:
+        return None
+    blog = match.group("old_blog") or match.group("new_blog") or ""
+    article_id = match.group("article_id")
+    if not blog or not article_id:
+        return None
+    canonical = f"https://habr.com/ru/companies/{blog}/articles/{article_id}/"
+    return _HabrArticleRef(blog=blog, article_id=article_id, canonical_url=canonical)
+
+
+def _parse_part_label(text: str) -> tuple[int, str] | None:
+    match = _HABR_PART_LABEL_RE.match(_normalize_space(text))
+    if match is None:
+        return None
+    part = int(match.group(1))
+    if part < 1:
+        return None
+    return part, match.group(2).strip()
+
+
+def _parse_part_title(title: str) -> tuple[int, str] | None:
+    match = _HABR_PART_TITLE_RE.search(_normalize_space(title))
+    if match is None:
+        return None
+    part = int(match.group(1))
+    if part < 1:
+        return None
+    return part, match.group(2).strip()
+
+
+def _same_heading_text(left: str, right: str) -> bool:
+    return _normalize_space(left).casefold() == _normalize_space(right).casefold()
+
+
+def _book_title_from_chapter_title(title: str) -> str:
+    normalized = _normalize_space(title)
+    match = _HABR_PART_TITLE_RE.search(normalized)
+    if match is not None:
+        prefix = normalized[: match.start()].strip(" .:-—–")
+        if prefix:
+            return prefix
+    return normalized
+
+
+def _extract_habr_chapter_links(
+    body: Tag, base_url: str
+) -> list[ChapterLink]:
+    source_ref = _parse_habr_article_url(base_url)
+    candidates: list[ChapterLink] = []
+    for anchor in body.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href:
+            continue
+        label = _parse_part_label(_element_text(anchor))
+        if label is None:
+            continue
+        resolved = _resolve_link(href, base_url)
+        if resolved is None:
+            continue
+        ref = _parse_habr_article_url(resolved)
+        if ref is None:
+            continue
+        part, title = label
+        candidates.append(
+            ChapterLink(
+                part=part,
+                title=title,
+                url=resolved,
+                blog=ref.blog,
+                article_id=ref.article_id,
+            )
+        )
+    if not candidates:
+        return []
+    if source_ref is not None:
+        candidates = [
+            link
+            for link in candidates
+            if link.blog.casefold() == source_ref.blog.casefold()
+        ]
+    else:
+        counts: dict[str, int] = {}
+        for link in candidates:
+            key = link.blog.casefold()
+            counts[key] = counts.get(key, 0) + 1
+        top_blog = max(counts, key=lambda key: counts[key])
+        candidates = [
+            link for link in candidates if link.blog.casefold() == top_blog
+        ]
+
+    by_part: dict[int, ChapterLink] = {}
+    by_article: dict[tuple[str, str], ChapterLink] = {}
+    for link in candidates:
+        article_key = (link.blog.casefold(), link.article_id)
+        existing_part = by_part.get(link.part)
+        existing_article = by_article.get(article_key)
+        if existing_part is not None:
+            if (
+                existing_part.blog.casefold(),
+                existing_part.article_id,
+            ) != article_key:
+                raise ExtractionError(
+                    f"Конфликт списка частей: часть {link.part} указывает "
+                    "на разные статьи"
+                )
+            if not _same_heading_text(existing_part.title, link.title):
+                raise ExtractionError(
+                    f"Конфликт списка частей: у части {link.part} разные названия"
+                )
+            continue
+        if existing_article is not None:
+            if existing_article.part != link.part:
+                raise ExtractionError(
+                    f"Конфликт списка частей: статья {link.article_id} указана "
+                    f"как части {existing_article.part} и {link.part}"
+                )
+            if not _same_heading_text(existing_article.title, link.title):
+                raise ExtractionError(
+                    f"Конфликт списка частей: у статьи {link.article_id} "
+                    "разные названия"
+                )
+            continue
+        by_part[link.part] = link
+        by_article[article_key] = link
+    return [by_part[part] for part in sorted(by_part)]
+
+
+def _extract_habr_article(
+    soup: BeautifulSoup, body: Tag, source_url: str
+) -> Article:
+    base_url = _canonical_url(soup, source_url)
+    h1 = None
+    for candidate in soup.find_all("h1"):
+        if candidate is body:
+            continue
+        if candidate.find_parent(class_="article-formatted-body") is not None:
+            continue
+        h1 = candidate
+        break
+    title = _element_text(h1) if h1 is not None else ""
+    if not title:
+        title = _page_title(soup)
+    if not title:
+        raise ExtractionError("Не удалось определить заголовок статьи")
+
+    username = soup.select_one(".tm-user-info__username")
+    author = _normalize_space(_element_text(username)) if username is not None else ""
+    if not author:
+        meta_author = _find_meta(soup, "author")
+        if meta_author and not meta_author.lower().startswith(("http://", "https://")):
+            author = _normalize_author(meta_author)
+
+    time_tag = soup.select_one(".tm-user-info time[datetime]")
+    if time_tag is None:
+        time_tag = soup.select_one("time[datetime]")
+    published: date | None = None
+    published_text = ""
+    if time_tag is not None:
+        raw_date = str(time_tag.get("datetime") or "").strip()
+        if not raw_date:
+            raw_date = _element_text(time_tag)
+        match = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)", raw_date)
+        if match is not None:
+            try:
+                published = date(
+                    int(match.group(1)), int(match.group(2)), int(match.group(3))
+                )
+            except ValueError:
+                published = None
+        if published is None:
+            published = _parse_date_text(raw_date)
+        if published is not None:
+            published_text = _russian_date_text(published)
+
+    blocks = _walk_blocks(body, base_url=base_url, include_h1=True)
+    if not any(not isinstance(block, SectionHeading) for block in blocks):
+        raise ExtractionError("В найденном контейнере статьи нет текстового содержимого")
+    chapters = _extract_habr_chapter_links(body, base_url)
+
+    return Article(
+        title=title,
+        author=author,
+        published=published,
+        published_text=published_text,
+        lang=_detect_language(soup),
+        genre=DEFAULT_GENRE,
+        source_url=base_url,
+        annotation=None,
+        blocks=blocks,
+        chapters=chapters,
+    )
+
+
+def _chapter_anchor(part: int) -> str:
+    return f"part-{part}"
+
+
+def _localize_nav_inlines(nodes: list[Inline]) -> list[Inline]:
+    localized: list[Inline] = []
+    for node in nodes:
+        if isinstance(node, Link):
+            label = _parse_part_label(_inline_plain_text(node.children))
+            if label is not None:
+                node = replace(node, href=f"#{_chapter_anchor(label[0])}")
+                localized.append(node)
+                continue
+        if isinstance(node, _INLINE_WRAPPERS):
+            localized.append(
+                replace(node, children=_localize_nav_inlines(node.children))
+            )
+        else:
+            localized.append(node)
+    return localized
+
+
+def _localize_navigation_list(block: ListBlock) -> ListBlock:
+    return replace(
+        block,
+        items=[
+            replace(item, inlines=_localize_nav_inlines(item.inlines))
+            for item in block.items
+        ],
+    )
+
+
+def _first_link(nodes: list[Inline]) -> Link | None:
+    for node in nodes:
+        if isinstance(node, Link):
+            return node
+        if isinstance(node, _INLINE_WRAPPERS):
+            found = _first_link(node.children)
+            if found is not None:
+                return found
+    return None
+
+
+def _is_parts_navigation_list(
+    block: Block, *, blog: str | None, part_numbers: set[int]
+) -> bool:
+    if not isinstance(block, ListBlock) or not block.items:
+        return False
+    for item in block.items:
+        link = _first_link(item.inlines)
+        if link is None:
+            return False
+        label = _parse_part_label(_inline_plain_text(link.children))
+        if label is None or label[0] not in part_numbers:
+            return False
+        ref = _parse_habr_article_url(link.href)
+        if ref is None:
+            return False
+        if blog is not None and ref.blog.casefold() != blog.casefold():
+            return False
+    return True
+
+
+def _is_other_parts_caption(block: Block) -> bool:
+    if not isinstance(block, Paragraph):
+        return False
+    text = _inline_plain_text(block.inlines)
+    return re.fullmatch(r"Другие части\s*:?", text, re.IGNORECASE) is not None
+
+
+def _clean_chapter_blocks(
+    blocks: list[Block],
+    *,
+    part: int,
+    blog: str | None,
+    part_numbers: set[int],
+) -> list[Block]:
+    if part == 1:
+        cleaned: list[Block] = []
+        nav_seen = False
+        for block in blocks:
+            if _is_parts_navigation_list(
+                block, blog=blog, part_numbers=part_numbers
+            ):
+                if nav_seen:
+                    continue
+                nav_seen = True
+                if isinstance(block, ListBlock):
+                    block = _localize_navigation_list(block)
+            cleaned.append(block)
+        return cleaned
+
+    cleaned = []
+    for block in blocks:
+        if _is_other_parts_caption(block):
+            continue
+        if _is_parts_navigation_list(block, blog=blog, part_numbers=part_numbers):
+            continue
+        cleaned.append(block)
+    return cleaned
+
+
+def _check_chapter_matches(
+    article: Article, expected_part: int, expected_title: str, url: str
+) -> None:
+    parsed = _parse_part_title(article.title)
+    if parsed is None:
+        raise ExtractionError(
+            f"Не удалось определить номер части в заголовке {article.title!r}: {url}"
+        )
+    part, title = parsed
+    if part != expected_part:
+        raise ExtractionError(
+            f"Загружена часть {part} вместо ожидаемой части {expected_part}: {url}"
+        )
+    if not _same_heading_text(title, expected_title):
+        raise ExtractionError(
+            f"Заголовок части {part} {title!r} не совпадает с ожидаемым "
+            f"{expected_title!r}: {url}"
+        )
+
+
+def _build_book(
+    source_article: Article,
+    *,
+    client: httpx.Client | None,
+    timeout: float,
+) -> Book:
+    refs = list(source_article.chapters)
+    source_ref = _parse_habr_article_url(source_article.source_url)
+    source_link: ChapterLink | None = None
+    if source_ref is not None:
+        for ref in refs:
+            if (
+                ref.blog.casefold() == source_ref.blog.casefold()
+                and ref.article_id == source_ref.article_id
+            ):
+                source_link = ref
+                break
+
+    if source_link is not None:
+        _check_chapter_matches(
+            source_article, source_link.part, source_link.title, source_article.source_url
+        )
+        source_part = source_link.part
+    else:
+        parsed = _parse_part_title(source_article.title)
+        if parsed is None:
+            raise ExtractionError(
+                "Не удалось определить номер части исходной статьи: "
+                f"{source_article.title!r}"
+            )
+        source_part, source_title = parsed
+        existing_part = next(
+            (ref for ref in refs if ref.part == source_part), None
+        )
+        if existing_part is not None:
+            if source_ref is None and _same_heading_text(
+                existing_part.title, source_title
+            ):
+                source_link = existing_part
+                source_ref = _parse_habr_article_url(source_link.url)
+                if source_ref is not None:
+                    source_article = replace(
+                        source_article, source_url=source_ref.canonical_url
+                    )
+                _check_chapter_matches(
+                    source_article,
+                    source_link.part,
+                    source_link.title,
+                    source_article.source_url,
+                )
+            else:
+                raise ExtractionError(
+                    f"Конфликт списка частей: исходная статья является частью "
+                    f"{source_part}, но на неё указывает другая ссылка"
+                )
+        else:
+            source_link = ChapterLink(
+                part=source_part,
+                title=source_title,
+                url=source_article.source_url,
+                blog=source_ref.blog if source_ref is not None else "",
+                article_id=source_ref.article_id if source_ref is not None else "",
+            )
+            _check_chapter_matches(
+                source_article,
+                source_link.part,
+                source_link.title,
+                source_article.source_url,
+            )
+
+    articles_by_part: dict[int, Article] = {source_part: source_article}
+    for ref in sorted(refs, key=lambda item: item.part):
+        if ref.part in articles_by_part:
+            continue
+        html = fetch_html(ref.url, timeout=timeout, client=client)
+        chapter = extract_article(html, ref.url)
+        _check_chapter_matches(chapter, ref.part, ref.title, ref.url)
+        loaded_ref = _parse_habr_article_url(chapter.source_url)
+        if loaded_ref is not None and (
+            loaded_ref.blog.casefold() != ref.blog.casefold()
+            or loaded_ref.article_id != ref.article_id
+        ):
+            raise ExtractionError(
+                f"Загруженная статья не совпадает со ссылкой на часть "
+                f"{ref.part}: {ref.url}"
+            )
+        articles_by_part[ref.part] = chapter
+
+    parts = sorted(articles_by_part)
+    max_part = parts[-1] if parts else 0
+    expected_parts = list(range(1, max_part + 1))
+    if parts != expected_parts:
+        missing = [part for part in expected_parts if part not in articles_by_part]
+        raise ExtractionError(
+            "Список частей неполный или с пропусками: отсутствуют части "
+            + ", ".join(str(part) for part in missing)
+        )
+
+    blog = source_ref.blog if source_ref is not None else (
+        refs[0].blog if refs else None
+    )
+    part_numbers = set(parts)
+    chapters: list[Article] = []
+    for part in parts:
+        chapter = articles_by_part[part]
+        cleaned_blocks = _clean_chapter_blocks(
+            chapter.blocks,
+            part=part,
+            blog=blog,
+            part_numbers=part_numbers,
+        )
+        chapters.append(replace(chapter, blocks=cleaned_blocks))
+
+    first = chapters[0]
+    authors: list[str] = []
+    for chapter in chapters:
+        author = chapter.author.strip()
+        if author and author not in authors:
+            authors.append(author)
+    if not authors:
+        authors.append(NEUTRAL_AUTHOR)
+
+    return Book(
+        title=_book_title_from_chapter_title(first.title),
+        authors=authors,
+        lang=first.lang or DEFAULT_LANG,
+        genre=first.genre or DEFAULT_GENRE,
+        source_url=first.source_url,
+        chapters=chapters,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1301,6 +1813,10 @@ def extract_article(html: str, source_url: str) -> Article:
 
     if soup.find(["html", "body"]) is None and soup.find(True) is None:
         raise ExtractionError("HTML-документ не содержит разметки")
+
+    habr_body = soup.select_one(".article-formatted-body")
+    if habr_body is not None:
+        return _extract_habr_article(soup, habr_body, source_url)
 
     if _find_tilda_records(soup) is not None:
         return _extract_tilda_article(soup, source_url)
@@ -1716,6 +2232,91 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     return data.decode("utf-8")
 
 
+def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
+    """Render an extracted multi-part book as an FB2 2.1 XML string."""
+    if not book.title.strip():
+        raise ConversionError("Нельзя сформировать FB2 без названия книги")
+    if not book.chapters:
+        raise ConversionError("В книге нет частей для FB2")
+
+    root = etree.Element(_qn("FictionBook"), nsmap={None: FB2_NS, "xlink": XLINK_NS})
+
+    description = etree.SubElement(root, _qn("description"))
+    title_info = etree.SubElement(description, _qn("title-info"))
+    etree.SubElement(title_info, _qn("genre")).text = book.genre or DEFAULT_GENRE
+    authors = [author.strip() for author in book.authors if author.strip()]
+    if not authors:
+        authors = [NEUTRAL_AUTHOR]
+    for author in authors:
+        author_element = etree.SubElement(title_info, _qn("author"))
+        etree.SubElement(author_element, _qn("nickname")).text = author
+    etree.SubElement(title_info, _qn("book-title")).text = book.title
+    etree.SubElement(title_info, _qn("lang")).text = book.lang or DEFAULT_LANG
+
+    document_info = etree.SubElement(description, _qn("document-info"))
+    doc_author = etree.SubElement(document_info, _qn("author"))
+    etree.SubElement(doc_author, _qn("nickname")).text = "html2fb2"
+    etree.SubElement(document_info, _qn("program-used")).text = f"html2fb2 {__version__}"
+    created_date = document_date or date.today()
+    doc_date = etree.SubElement(document_info, _qn("date"))
+    doc_date.set("value", created_date.isoformat())
+    doc_date.text = created_date.isoformat()
+    etree.SubElement(document_info, _qn("src-url")).text = book.source_url
+    digest = hashlib.sha1(
+        f"{book.source_url}|{book.title}".encode("utf-8")
+    ).hexdigest()
+    etree.SubElement(document_info, _qn("id")).text = f"html2fb2-{digest[:16]}"
+    etree.SubElement(document_info, _qn("version")).text = "1.0"
+
+    body = etree.SubElement(root, _qn("body"))
+    body_title = etree.SubElement(body, _qn("title"))
+    etree.SubElement(body_title, _qn("p")).text = book.title
+    for part, chapter in enumerate(book.chapters, 1):
+        section = etree.SubElement(body, _qn("section"))
+        section.set("id", _chapter_anchor(part))
+        chapter_title = etree.SubElement(section, _qn("title"))
+        etree.SubElement(chapter_title, _qn("p")).text = chapter.title
+
+        intro_blocks: list[Block] = []
+        heading_groups: list[tuple[str, list[Block]]] = []
+        for block in chapter.blocks:
+            if isinstance(block, SectionHeading):
+                heading_groups.append((block.text, []))
+            elif heading_groups:
+                heading_groups[-1][1].append(block)
+            else:
+                intro_blocks.append(block)
+
+        if not heading_groups:
+            for block in chapter.blocks:
+                _render_block(section, block)
+            continue
+
+        if intro_blocks:
+            intro_section = etree.SubElement(section, _qn("section"))
+            for block in intro_blocks:
+                _render_block(intro_section, block)
+        for heading, blocks in heading_groups:
+            nested_section = etree.SubElement(section, _qn("section"))
+            nested_title = etree.SubElement(nested_section, _qn("title"))
+            etree.SubElement(nested_title, _qn("p")).text = heading
+            for block in blocks:
+                _render_block(nested_section, block)
+            if not blocks:
+                etree.SubElement(nested_section, _qn("p"))
+
+    _indent_structural(root, 0)
+    data = etree.tostring(root, encoding="utf-8", xml_declaration=True, pretty_print=False)
+    data = data.replace(
+        b"<?xml version='1.0' encoding='utf-8'?>",
+        b'<?xml version="1.0" encoding="utf-8"?>',
+        1,
+    )
+    if not data.endswith(b"\n"):
+        data += b"\n"
+    return data.decode("utf-8")
+
+
 # ---------------------------------------------------------------------------
 # Output paths and top-level API
 
@@ -1786,6 +2387,9 @@ def html_to_fb2(
     """Convert an article at *source* (.url path, URL, or local HTML) into FB2 XML."""
     html, source_url = _load_source_html(str(source), timeout=timeout, client=client)
     article = extract_article(html, source_url)
+    if article.chapters:
+        book = _build_book(article, client=client, timeout=timeout)
+        return render_book_fb2(book)
     return render_fb2(article)
 
 

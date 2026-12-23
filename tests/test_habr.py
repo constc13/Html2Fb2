@@ -1,0 +1,592 @@
+from __future__ import annotations
+
+import re
+from datetime import date
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+from lxml import etree
+
+from html2fb2.convert import (
+    FB2_NS,
+    XLINK_NS,
+    ExtractionError,
+    FetchError,
+    extract_article,
+    html_to_fb2,
+    render_fb2,
+    save_fb2,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+ROOT = Path(__file__).resolve().parents[1]
+XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
+XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
+NS = {"fb": FB2_NS, "xlink": XLINK_NS}
+
+PART1_URL = "https://habr.com/ru/company/macloud/blog/700001/"
+PART2_URL = "https://habr.com/ru/company/macloud/blog/700002/"
+PART3_URL = "https://habr.com/ru/company/macloud/blog/700003/"
+CANONICAL1_URL = "https://habr.com/ru/companies/macloud/articles/700001/"
+CANONICAL2_URL = "https://habr.com/ru/companies/macloud/articles/700002/"
+CANONICAL3_URL = "https://habr.com/ru/companies/macloud/articles/700003/"
+
+PART_FILES = {
+    "700001": "habr_part1.html",
+    "700002": "habr_part2.html",
+    "700003": "habr_part3.html",
+}
+PART_TITLES = [
+    "Карманная книга по TypeScript. Часть 1. Основы",
+    "Карманная книга по TypeScript. Часть 2. Типы на каждый день",
+    "Карманная книга по TypeScript. Часть 3. Сужение типов",
+]
+
+
+def load_fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def parse_fb2(xml: str) -> etree._Element:
+    return etree.fromstring(xml.encode("utf-8"))
+
+
+def normalize_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def validate_against_xsd(xml: str) -> None:
+    if not XSD_PATH.exists():
+        pytest.skip("FB2 XSD schema is not available")
+    fb2_doc = etree.parse(str(XSD_PATH))
+    if XLINK_XSD_PATH.exists():
+        xs_ns = "http://www.w3.org/2001/XMLSchema"
+        xlink_import = etree.Element(f"{{{xs_ns}}}import")
+        xlink_import.set("namespace", XLINK_NS)
+        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
+        fb2_doc.getroot().insert(0, xlink_import)
+    schema = etree.XMLSchema(fb2_doc)
+    root = parse_fb2(xml)
+    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
+
+
+def make_client(handler) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def make_habr_handler(
+    records: list[str],
+    *,
+    overrides: dict[str, str] | None = None,
+    fail_id: str | None = None,
+):
+    overrides = overrides or {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        path = urlsplit(url).path
+        old_match = re.match(r"^/ru/company/macloud/blog/(\d+)/$", path)
+        if old_match:
+            article_id = old_match.group(1)
+            return httpx.Response(
+                301,
+                headers={
+                    "location": (
+                        "https://habr.com/ru/companies/macloud/articles/"
+                        f"{article_id}/"
+                    )
+                },
+                request=request,
+            )
+        new_match = re.match(r"^/ru/companies/macloud/articles/(\d+)/$", path)
+        if not new_match:
+            return httpx.Response(404, text="not found", request=request)
+        article_id = new_match.group(1)
+        if article_id == fail_id:
+            return httpx.Response(500, text="server error", request=request)
+        if article_id in overrides:
+            text = overrides[article_id]
+        elif article_id in PART_FILES:
+            text = load_fixture(PART_FILES[article_id])
+        else:
+            return httpx.Response(404, text="not found", request=request)
+        return httpx.Response(
+            200,
+            text=text,
+            headers={"content-type": "text/html; charset=utf-8"},
+            request=request,
+        )
+
+    return handler
+
+
+def top_sections(root: etree._Element) -> list[etree._Element]:
+    return root.xpath("./fb:body/fb:section", namespaces=NS)
+
+
+def section_title(section: etree._Element) -> str:
+    return normalize_text(
+        "".join(section.xpath("./fb:title//text()", namespaces=NS))
+    )
+
+
+def test_habr_metadata_is_clean_and_date_is_recognized() -> None:
+    article1 = extract_article(load_fixture("habr_part1.html"), PART1_URL)
+    assert article1.title == PART_TITLES[0]
+    assert article1.author == "owlofmacloud"
+    assert article1.published == date(2021, 5, 29)
+    assert article1.published_text == "29 мая 2021"
+    assert article1.source_url == CANONICAL1_URL
+    assert article1.lang == "ru"
+
+    article3 = extract_article(load_fixture("habr_part3.html"), PART3_URL)
+    assert article3.title == PART_TITLES[2]
+    assert article3.author == "S_ILya"
+    assert article3.published == date(2021, 6, 2)
+    assert article3.published_text == "2 июня 2021"
+    assert article3.source_url == CANONICAL3_URL
+
+    xml = render_fb2(article3)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    author = root.find("./fb:description/fb:title-info/fb:author", namespaces=NS)
+    assert author is not None
+    assert author.findtext("fb:nickname", namespaces=NS) == "S_ILya"
+    assert author.find("fb:first-name", namespaces=NS) is None
+    title_date = root.find("./fb:description/fb:title-info/fb:date", namespaces=NS)
+    assert title_date is not None
+    assert title_date.get("value") == "2021-06-02"
+    assert title_date.text == "2 июня 2021"
+    body_text = normalize_text(
+        "".join(root.xpath("./fb:body//text()", namespaces=NS))
+    )
+    for forbidden in (
+        "Время чтения",
+        "Хабы:",
+        "Теги:",
+        "Комментарии",
+        "2 июня 2021",
+    ):
+        assert forbidden not in body_text
+    for expected in ("Уникальный текст третьей части.", "Текст про тип never."):
+        assert expected in body_text
+
+
+def test_habr_single_local_html_without_chapters_converts_as_before() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(500, text="unexpected fetch", request=request)
+
+    with make_client(handler) as client:
+        xml = html_to_fb2(FIXTURES / "habr_single.html", client=client)
+
+    assert calls == []
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert root.findtext(
+        "./fb:description/fb:title-info/fb:book-title", namespaces=NS
+    ) == "Одиночная статья про TypeScript"
+    author = root.find("./fb:description/fb:title-info/fb:author", namespaces=NS)
+    assert author is not None
+    assert author.findtext("fb:nickname", namespaces=NS) == "S_ILya"
+    title_date = root.find("./fb:description/fb:title-info/fb:date", namespaces=NS)
+    assert title_date is not None and title_date.get("value") == "2021-06-05"
+    assert root.findtext("./fb:description/fb:document-info/fb:src-url", namespaces=NS) == (
+        "https://habr.com/ru/companies/macloud/articles/700099/"
+    )
+    body_text = normalize_text(
+        "".join(root.xpath("./fb:body//text()", namespaces=NS))
+    )
+    for expected in (
+        "Текст одиночной статьи с ссылкой.",
+        "Первый раздел",
+        "Содержимое первого раздела.",
+        "const answer = 42",
+    ):
+        assert expected in body_text
+    for forbidden in ("Время чтения", "Хабы:", "Теги:"):
+        assert forbidden not in body_text
+
+
+def test_habr_book_conversion_order_metadata_nested_sections_and_xsd(
+    tmp_path: Path,
+) -> None:
+    records: list[str] = []
+    output = tmp_path / "Out" / "book.fb2"
+    with make_client(make_habr_handler(records)) as client:
+        saved = save_fb2(PART1_URL, output=output, client=client)
+
+    assert saved == output
+    xml = output.read_text(encoding="utf-8")
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+
+    title_info = root.find("./fb:description/fb:title-info", namespaces=NS)
+    assert title_info is not None
+    assert title_info.findtext("fb:book-title", namespaces=NS) == (
+        "Карманная книга по TypeScript"
+    )
+    assert title_info.find("fb:date", namespaces=NS) is None
+    authors = title_info.findall("fb:author", namespaces=NS)
+    assert [author.findtext("fb:nickname", namespaces=NS) for author in authors] == [
+        "owlofmacloud",
+        "S_ILya",
+    ]
+    for author in authors:
+        assert author.find("fb:first-name", namespaces=NS) is None
+        assert author.find("fb:last-name", namespaces=NS) is None
+    assert root.findtext("./fb:description/fb:document-info/fb:src-url", namespaces=NS) == (
+        CANONICAL1_URL
+    )
+    assert normalize_text(
+        "".join(root.xpath("./fb:body/fb:title//text()", namespaces=NS))
+    ) == "Карманная книга по TypeScript"
+
+    sections = top_sections(root)
+    assert len(sections) == 3
+    assert [section.get("id") for section in sections] == [
+        "part-1",
+        "part-2",
+        "part-3",
+    ]
+    assert [section_title(section) for section in sections] == PART_TITLES
+
+    chapter1, chapter2, chapter3 = sections
+    nested1 = chapter1.xpath("./fb:section", namespaces=NS)
+    assert [
+        normalize_text("".join(part.xpath("./fb:title//text()", namespaces=NS)))
+        for part in nested1
+    ] == ["", "Проверка статических типов", "Ошибки, не являющиеся исключениями"]
+    chapter1_text = normalize_text("".join(chapter1.itertext()))
+    for expected in (
+        "Введение первой части:",
+        "жирный",
+        "курсив",
+        "Текст раздела про статические типы.",
+        "Подзаголовок с кодом",
+        "Первый пункт",
+        "Второй пункт",
+        "Операция",
+        "Сложение",
+        "Сумма",
+        "Текст второго раздела первой части.",
+    ):
+        assert expected in chapter1_text
+    chapter1_code = chapter1.xpath(".//fb:p/fb:code/text()", namespaces=NS)
+    assert "const message = 'Hello World'\n\nmessage.toLowerCase()" in chapter1_code
+    assert any("Операция" in line and "Результат" in line for line in chapter1_code)
+    chapter1_subtitles = chapter1.xpath(".//fb:subtitle//text()", namespaces=NS)
+    assert "Подзаголовок с кодом" in chapter1_subtitles
+    assert "жирный" in chapter1.xpath(".//fb:strong//text()", namespaces=NS)
+    assert "курсив" in chapter1.xpath(".//fb:emphasis//text()", namespaces=NS)
+
+    nested2 = chapter2.xpath("./fb:section", namespaces=NS)
+    assert [
+        normalize_text("".join(part.xpath("./fb:title//text()", namespaces=NS)))
+        for part in nested2
+    ] == ["", "Примитивы", "Массивы"]
+    chapter2_text = normalize_text("".join(chapter2.itertext()))
+    assert "Уникальный текст второй части." in chapter2_text
+    assert "Текст про примитивы string и number." in chapter2_text
+    assert "function identity(arg: number): number {" in chapter2_text
+
+    nested3 = chapter3.xpath("./fb:section", namespaces=NS)
+    assert [
+        normalize_text("".join(part.xpath("./fb:title//text()", namespaces=NS)))
+        for part in nested3
+    ] == ["", "Защитник типа typeof", "Тип never"]
+    chapter3_text = normalize_text("".join(chapter3.itertext()))
+    assert "Уникальный текст третьей части." in chapter3_text
+    assert "Текст про тип never." in chapter3_text
+    assert "function padLeft(padding: number | string, input: string) {" in chapter3_text
+
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    body_text = normalize_text("".join(body.itertext()))
+    assert "Другие части" not in body_text
+    for forbidden in (
+        "Время чтения",
+        "Хабы:",
+        "Теги:",
+        "Комментарии",
+        "29 мая 2021",
+        "30 мая 2021",
+        "2 июня 2021",
+        "sourcecraft.dev",
+    ):
+        assert forbidden not in body_text
+
+    all_links = body.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert all("70000" not in href for href in all_links)
+    assert [
+        link.get(f"{{{XLINK_NS}}}href")
+        for link in chapter1.xpath(".//fb:a", namespaces=NS)
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ] == ["#part-1", "#part-2", "#part-3"]
+    assert all("70000" not in href for href in chapter2.xpath(".//fb:a/@xlink:href", namespaces=NS))
+    assert all("70000" not in href for href in chapter3.xpath(".//fb:a/@xlink:href", namespaces=NS))
+    for expected_href in (
+        "https://typescript-handbook.ru/",
+        "https://example.org/ts-docs",
+        "https://www.typescriptlang.org/docs/handbook/intro.html",
+        "https://developer.mozilla.org/ru/docs/Web/JavaScript",
+        "https://example.org/narrowing",
+    ):
+        assert expected_href in all_links
+
+    assert records == [
+        PART1_URL,
+        CANONICAL1_URL,
+        PART2_URL,
+        CANONICAL2_URL,
+        PART3_URL,
+        CANONICAL3_URL,
+    ]
+    assert list(output.parent.glob("*.tmp")) == []
+
+
+def test_habr_book_navigation_links_point_to_chapter_sections() -> None:
+    records: list[str] = []
+    with make_client(make_habr_handler(records)) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    sections = top_sections(root)
+    assert [section.get("id") for section in sections] == [
+        "part-1",
+        "part-2",
+        "part-3",
+    ]
+
+    nav_links = [
+        link
+        for link in sections[0].xpath(".//fb:a", namespaces=NS)
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ]
+    assert [link.get(f"{{{XLINK_NS}}}href") for link in nav_links] == [
+        "#part-1",
+        "#part-2",
+        "#part-3",
+    ]
+    assert [normalize_text("".join(link.itertext())) for link in nav_links] == [
+        "Часть 1. Основы",
+        "Часть 2. Типы на каждый день",
+        "Часть 3. Сужение типов",
+    ]
+    section_ids = {section.get("id") for section in sections}
+    for link in nav_links:
+        href = link.get(f"{{{XLINK_NS}}}href")
+        assert href is not None and href.startswith("#")
+        assert href[1:] in section_ids
+
+    all_links = body.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert all("70000" not in href for href in all_links)
+
+
+def test_habr_book_can_start_from_url_file_and_needs_network_for_chapters(
+    tmp_path: Path,
+) -> None:
+    url_file = tmp_path / "In" / "Карманная книга по TypeScript.url"
+    url_file.parent.mkdir()
+    url_file.write_text(
+        f"[InternetShortcut]\nURL={PART1_URL}\n", encoding="utf-8"
+    )
+
+    records: list[str] = []
+    output = tmp_path / "Out" / "book.fb2"
+    with make_client(make_habr_handler(records)) as client:
+        saved = save_fb2(url_file, output=output, client=client)
+
+    assert saved == output
+    root = parse_fb2(output.read_text(encoding="utf-8"))
+    assert [section_title(section) for section in top_sections(root)] == PART_TITLES
+    assert PART2_URL in records and PART3_URL in records
+
+    local_records: list[str] = []
+    with make_client(make_habr_handler(local_records)) as client:
+        xml = html_to_fb2(FIXTURES / "habr_part1.html", client=client)
+    local_root = parse_fb2(xml)
+    validate_against_xsd(xml)
+    assert [
+        section_title(section) for section in top_sections(local_root)
+    ] == PART_TITLES
+    assert local_root.findtext(
+        "./fb:description/fb:document-info/fb:src-url", namespaces=NS
+    ) == CANONICAL1_URL
+    assert not any("700001" in url for url in local_records)
+    assert sorted(local_records) == sorted(
+        [
+            PART2_URL,
+            CANONICAL2_URL,
+            PART3_URL,
+            CANONICAL3_URL,
+        ]
+    )
+
+
+def test_habr_book_dedupes_parts_and_ignores_foreign_links() -> None:
+    part1_html = load_fixture("habr_part1.html")
+    injected = (
+        '<li><a href="https://habr.com/ru/companies/macloud/articles/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n"
+        '<li><a href="https://habr.com/ru/companies/other/articles/999999/">'
+        "Часть 9. Чужая</a></li>\n"
+        '<li><a href="https://example.org/part-9">Часть 9. Внешняя</a></li>\n'
+        '<li><a href="https://habr.com/ru/companies/macloud/articles/888888/">'
+        "Другое</a></li>\n"
+    )
+    part1_html = part1_html.replace("</ul><br/>", injected + "</ul><br/>", 1)
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    sections = top_sections(root)
+    assert [section_title(section) for section in sections] == PART_TITLES
+    assert not any("999999" in url or "888888" in url for url in records)
+    assert not any("example.org" in url for url in records)
+    assert records.count(PART2_URL) == 1
+    assert records.count(CANONICAL2_URL) == 1
+    body_text = normalize_text("".join(root.xpath("./fb:body//text()", namespaces=NS)))
+    assert "Часть 9. Чужая" in body_text
+    assert "Часть 9. Внешняя" in body_text
+    assert "Другое" in body_text
+
+
+def test_habr_book_adds_source_when_missing_from_navigation_list() -> None:
+    part2_html = load_fixture("habr_part2.html")
+    part2_html = part2_html.replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "",
+        1,
+    )
+    assert 'blog/700002/">Часть 2.' not in part2_html
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700002": part2_html})
+    ) as client:
+        xml = html_to_fb2(PART2_URL, client=client)
+
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    sections = top_sections(root)
+    assert [section_title(section) for section in sections] == PART_TITLES
+    assert root.findtext(
+        "./fb:description/fb:document-info/fb:src-url", namespaces=NS
+    ) == CANONICAL1_URL
+
+
+def test_habr_book_rejects_gap_in_parts() -> None:
+    part1_html = load_fixture("habr_part1.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        with pytest.raises(ExtractionError, match="пропуск|неполн"):
+            html_to_fb2(PART1_URL, client=client)
+    assert PART3_URL in records
+
+
+def test_habr_book_rejects_conflicting_part_links() -> None:
+    part1_html = load_fixture("habr_part1.html").replace(
+        "https://habr.com/ru/company/macloud/blog/700003/",
+        "https://habr.com/ru/company/macloud/blog/700002/",
+        1,
+    )
+    with pytest.raises(ExtractionError, match="Конфликт"):
+        extract_article(part1_html, PART1_URL)
+
+    other_part_html = load_fixture("habr_part1.html").replace(
+        "https://habr.com/ru/company/macloud/blog/700003/",
+        "https://habr.com/ru/company/macloud/blog/700002/",
+        1,
+    ).replace(
+        "Часть 3. Сужение типов</a>",
+        "Часть 4. Сужение типов</a>",
+        1,
+    )
+    with pytest.raises(ExtractionError, match="Конфликт"):
+        extract_article(other_part_html, PART1_URL)
+
+
+def test_habr_local_html_without_canonical_infers_blog_and_canonical_url(
+    tmp_path: Path,
+) -> None:
+    html = load_fixture("habr_part1.html").replace(
+        '  <link rel="canonical" href="https://habr.com/ru/companies/macloud/articles/700001/">\n',
+        "",
+        1,
+    )
+    assert "rel=\"canonical\"" not in html
+    local_html = tmp_path / "part1.html"
+    local_html.write_text(html, encoding="utf-8")
+    records: list[str] = []
+    with make_client(make_habr_handler(records)) as client:
+        xml = html_to_fb2(local_html, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert [section_title(section) for section in top_sections(root)] == PART_TITLES
+    assert root.findtext(
+        "./fb:description/fb:document-info/fb:src-url", namespaces=NS
+    ) == CANONICAL1_URL
+
+
+@pytest.mark.parametrize(
+    ("new_title", "pattern"),
+    [
+        (
+            "Часть 3. Типы на каждый день",
+            "вместо ожидаемой части 2",
+        ),
+        (
+            "Часть 2. Другое название",
+            "не совпадает",
+        ),
+    ],
+)
+def test_habr_book_rejects_chapter_number_or_title_mismatch(
+    new_title: str, pattern: str
+) -> None:
+    part2_html = load_fixture("habr_part2.html").replace(
+        f"<span>{PART_TITLES[1]}</span>",
+        f"<span>Карманная книга по TypeScript. {new_title}</span>",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700002": part2_html})
+    ) as client:
+        with pytest.raises(ExtractionError, match=pattern):
+            html_to_fb2(PART1_URL, client=client)
+
+
+def test_habr_book_chapter_fetch_error_is_atomic(tmp_path: Path) -> None:
+    records: list[str] = []
+    with make_client(make_habr_handler(records, fail_id="700002")) as client:
+        with pytest.raises(FetchError, match="HTTP 500"):
+            save_fb2(PART1_URL, output=tmp_path / "Out" / "new.fb2", client=client)
+    assert not (tmp_path / "Out" / "new.fb2").exists()
+    assert not (tmp_path / "Out").exists()
+
+    output = tmp_path / "existing.fb2"
+    output.write_text("old content", encoding="utf-8")
+    with make_client(make_habr_handler(records, fail_id="700002")) as client:
+        with pytest.raises(FetchError, match="HTTP 500"):
+            save_fb2(PART1_URL, output=output, client=client)
+    assert output.read_text(encoding="utf-8") == "old content"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["existing.fb2"]
