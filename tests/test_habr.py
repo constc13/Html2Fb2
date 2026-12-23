@@ -633,6 +633,107 @@ def test_habr_ignores_foreign_link_with_excessive_part_number() -> None:
     assert "Часть 1001. Что-то" in body_text
 
 
+def test_habr_ignores_foreign_blog_part_link_with_excessive_part_number() -> None:
+    part1_html = load_fixture("habr_part1.html").replace(
+        "</ul><br/>",
+        '<li><a href="https://habr.com/ru/companies/other/articles/999999/">'
+        "Часть 1001. Чужая</a></li>\n</ul><br/>",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    sections = top_sections(root)
+    assert [section_title(section) for section in sections] == PART_TITLES
+    assert not any("999999" in url for url in records)
+    body_text = normalize_text(
+        "".join(root.xpath("./fb:body//text()", namespaces=NS))
+    )
+    assert "Часть 1001. Чужая" in body_text
+    all_hrefs = root.xpath("//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert "https://habr.com/ru/companies/other/articles/999999/" in all_hrefs
+    assert internal_hrefs(sections[0]) == ["#part-1", "#part-2", "#part-3"]
+
+
+def test_habr_ignores_stray_part_link_with_excessive_part_number() -> None:
+    html = load_fixture("habr_single.html").replace(
+        '<p>Текст одиночной статьи с <a href="https://example.org/single">ссылкой</a>.</p>',
+        "<p>Текст одиночной статьи, см. также "
+        '<a href="https://habr.com/ru/companies/macloud/articles/700050/">'
+        "Часть 1001. Случайная</a>.</p>",
+        1,
+    )
+    article = extract_article(html, SINGLE_URL)
+    assert article.chapters == []
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    hrefs = root.xpath("//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert "https://habr.com/ru/companies/macloud/articles/700050/" in hrefs
+    assert not any(href.startswith("#part-") for href in hrefs)
+
+    huge_html = html.replace(
+        "Часть 1001. Случайная",
+        f"Часть {'9' * 5000}. Случайная",
+        1,
+    )
+    assert extract_article(huge_html, SINGLE_URL).chapters == []
+
+
+def test_habr_book_keeps_foreign_habr_link_outside_chapters_external() -> None:
+    part2_html = load_fixture("habr_part2.html").replace(
+        "<p>Уникальный текст второй части.</p><br/>",
+        "<p>Уникальный текст второй части. Ссылка: "
+        '<a href="https://habr.com/ru/companies/other/articles/999998/">'
+        "Часть 1001. Вне книги</a>.</p><br/>",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700002": part2_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    sections = top_sections(root)
+    assert [section_title(section) for section in sections] == PART_TITLES
+    assert not any("999998" in url for url in records)
+    chapter2_text = normalize_text("".join(sections[1].itertext()))
+    assert "Часть 1001. Вне книги" in chapter2_text
+    chapter2_hrefs = sections[1].xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert "https://habr.com/ru/companies/other/articles/999998/" in chapter2_hrefs
+    assert not any(href.startswith("#part-") for href in chapter2_hrefs)
+
+
+def test_habr_part_limit_still_applies_to_confirmed_series_and_title() -> None:
+    part1_html = load_fixture("habr_part1.html").replace(
+        "Часть 2. Типы на каждый день</a>",
+        "Часть 1001. Типы на каждый день</a>",
+        1,
+    )
+    with pytest.raises(ExtractionError, match="Слишком большой номер части"):
+        extract_article(part1_html, PART1_URL)
+
+    title_html = load_fixture("habr_part1.html").replace(
+        "<span>Карманная книга по TypeScript. Часть 1. Основы</span>",
+        "<span>Карманная книга по TypeScript. Часть 1001. Основы</span>",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": title_html})
+    ) as client:
+        with pytest.raises(ExtractionError, match="Слишком большой номер части"):
+            html_to_fb2(PART1_URL, client=client)
+    assert not any("700002" in url or "700003" in url for url in records)
+
+
 def test_habr_rejects_excessive_part_number_in_habr_link() -> None:
     part1_html = load_fixture("habr_part1.html").replace(
         "Часть 3. Сужение типов</a>",
