@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
+import posixpath
 import re
 import tempfile
+import time
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
+from html import escape as _html_escape
 from pathlib import Path
-from urllib.parse import SplitResult, unquote, urljoin, urlsplit
+from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
@@ -26,6 +31,41 @@ NEUTRAL_AUTHOR = "Аноним"
 DEFAULT_GENRE = "comp_programming"
 DEFAULT_LANG = "ru"
 DEFAULT_TIMEOUT = 30.0
+CRAWL_MAX_DEPTH = 2
+CRAWL_MAX_DOCUMENTS = 30
+CRAWL_MIN_DELAY = 1.0
+CRAWL_MAX_PAGE_BYTES = 5 * 1024 * 1024
+CRAWL_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+IMAGE_MAX_COUNT = 50
+IMAGE_MAX_BYTES = 3 * 1024 * 1024
+IMAGE_MAX_TOTAL_BYTES = 30 * 1024 * 1024
+# External CDN hosts are skipped unless explicitly listed here or passed
+# with --image-host.
+IMAGE_EXTERNAL_ALLOWLIST: frozenset[str] = frozenset()
+IMAGE_ALLOWED_TYPES = frozenset({"image/jpeg", "image/png", "image/gif"})
+IMAGE_GENERIC_MIME_TYPES = frozenset(
+    {
+        "",
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/binary",
+        "application/x-octet-stream",
+    }
+)
+IMAGE_HOSTS_BY_SITE = {
+    "habr": frozenset(
+        {
+            "habr.com",
+            "www.habr.com",
+            "habrastorage.org",
+            "*.habrastorage.org",
+            "i.habr.com",
+        }
+    ),
+    "github": frozenset({"raw.githubusercontent.com", "github.com", "www.github.com"}),
+}
+HABR_PAGE_HOSTS = frozenset({"habr.com", "www.habr.com"})
+GITHUB_PAGE_HOSTS = IMAGE_HOSTS_BY_SITE["github"]
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 html2fb2/0.1"
@@ -66,6 +106,14 @@ class ExtractionError(ConversionError):
 
 class OutputError(ConversionError):
     """The FB2 file could not be written."""
+
+
+class CrawlLimitError(ConversionError):
+    """A crawl limit (documents or bytes) was exceeded."""
+
+
+class _CrossHostRedirectError(FetchError):
+    """A crawl request was redirected outside the allowed host set."""
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +406,15 @@ class Link:
 
 
 @dataclass(slots=True)
+class Image:
+    src: str
+    alt: str = ""
+    caption: str = ""
+    data: bytes | None = None
+    content_type: str | None = None
+
+
+@dataclass(slots=True)
 class Sub:
     children: list[Inline]
 
@@ -367,7 +424,7 @@ class Sup:
     children: list[Inline]
 
 
-Inline = Text | Strong | Emphasis | Strike | InlineCode | Link | Sub | Sup
+Inline = Text | Strong | Emphasis | Strike | InlineCode | Link | Sub | Sup | Image
 _INLINE_WRAPPERS = (Strong, Emphasis, Strike, InlineCode, Link, Sub, Sup)
 
 
@@ -423,7 +480,7 @@ class TableBlock:
     rows: list[TableRow]
 
 
-Block = Paragraph | Subtitle | SectionHeading | CodeBlock | ListBlock | TableBlock
+Block = Paragraph | Subtitle | SectionHeading | CodeBlock | ListBlock | TableBlock | Image
 
 
 @dataclass(frozen=True, slots=True)
@@ -710,6 +767,11 @@ def _normalize_nodes(nodes: list[Inline], prev_space: bool) -> tuple[list[Inline
             prev_space = text.endswith(" ")
             continue
 
+        if isinstance(node, Image):
+            result.append(node)
+            prev_space = False
+            continue
+
         if isinstance(node, _INLINE_WRAPPERS):
             children, new_prev_space = _normalize_nodes(node.children, prev_space)
             if not children:
@@ -736,6 +798,8 @@ def _rstrip_nodes(nodes: list[Inline]) -> list[Inline]:
                 break
             result.pop()
             continue
+        if not isinstance(last, _INLINE_WRAPPERS):
+            break
         children = _rstrip_nodes(last.children)
         if children:
             last.children = children
@@ -771,44 +835,240 @@ def _resolve_link(href: str, base_url: str) -> str | None:
     return None
 
 
-def _inline_from_tag(tag: Tag, *, base_url: str, allow_links: bool) -> list[Inline]:
+def _resolve_media_url(src: str, base_url: str) -> str | None:
+    value = src.strip()
+    if not value:
+        return None
+    lower = value.lower()
+    if lower.startswith(("javascript:", "data:", "vbscript:", "blob:")):
+        return None
+    try:
+        resolved = urljoin(base_url, value) if base_url else value
+    except ValueError:
+        return None
+    return _display_url(resolved)
+
+
+def _srcset_best_url(srcset: str) -> str | None:
+    best: tuple[float, int, str] | None = None
+    for index, raw_candidate in enumerate(srcset.split(",")):
+        candidate = raw_candidate.strip()
+        if not candidate:
+            continue
+        parts = candidate.split()
+        url = parts[0].strip()
+        if not url or url.lower().startswith("data:"):
+            continue
+        score = 1.0
+        if len(parts) > 1:
+            descriptor = parts[1].strip().lower()
+            try:
+                if descriptor.endswith("w"):
+                    score = float(descriptor[:-1])
+                elif descriptor.endswith("x"):
+                    score = float(descriptor[:-1]) * 1000.0
+            except ValueError:
+                score = 1.0
+        item = (score, index, url)
+        if best is None or item[:2] > best[:2]:
+            best = item
+    return best[2] if best is not None else None
+
+
+def _image_from_tag(
+    tag: Tag, *, base_url: str, caption: str = ""
+) -> Image | None:
     name = (tag.name or "").lower()
+    if name == "img":
+        src = ""
+        srcset = str(tag.get("srcset") or "").strip()
+        if srcset:
+            src = _srcset_best_url(srcset) or ""
+        if not src:
+            src = str(tag.get("src") or "").strip()
+        alt = _normalize_space(str(tag.get("alt") or ""))
+        if not caption:
+            caption = _normalize_space(str(tag.get("title") or ""))
+    elif name == "picture":
+        candidates: list[tuple[float, int, str]] = []
+        order = 0
+        for source in tag.find_all("source"):
+            srcset = str(source.get("srcset") or "").strip()
+            if not srcset:
+                continue
+            for raw_candidate in srcset.split(","):
+                candidate = raw_candidate.strip()
+                if not candidate:
+                    continue
+                parts = candidate.split()
+                url = parts[0].strip()
+                if not url or url.lower().startswith("data:"):
+                    continue
+                score = 1.0
+                if len(parts) > 1:
+                    descriptor = parts[1].strip().lower()
+                    try:
+                        if descriptor.endswith("w"):
+                            score = float(descriptor[:-1])
+                        elif descriptor.endswith("x"):
+                            score = float(descriptor[:-1]) * 1000.0
+                    except ValueError:
+                        score = 1.0
+                candidates.append((score, order, url))
+                order += 1
+        img = tag.find("img")
+        img_srcset = str(img.get("srcset") or "").strip() if img is not None else ""
+        if img_srcset:
+            best = _srcset_best_url(img_srcset)
+            if best:
+                candidates.append((0.0, order, best))
+                order += 1
+        img_src = str(img.get("src") or "").strip() if img is not None else ""
+        if img_src:
+            candidates.append((-1.0, order, img_src))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], -item[1]))
+        src = candidates[-1][2]
+        alt = (
+            _normalize_space(str(img.get("alt") or ""))
+            if img is not None
+            else ""
+        )
+        if not caption and img is not None:
+            caption = _normalize_space(str(img.get("title") or ""))
+    else:
+        return None
+
+    resolved = _resolve_media_url(src, base_url)
+    if resolved is None:
+        return None
+    return Image(src=resolved, alt=alt, caption=caption)
+
+
+def _image_alt_text(tag: Tag) -> str:
+    name = (tag.name or "").lower()
+    if name == "img":
+        return _normalize_space(str(tag.get("alt") or tag.get("title") or ""))
+    if name == "picture":
+        img = tag.find("img")
+        if img is not None:
+            return _normalize_space(str(img.get("alt") or img.get("title") or ""))
+    return ""
+
+
+def _inline_from_tag(
+    tag: Tag,
+    *,
+    base_url: str,
+    allow_links: bool,
+    include_images: bool = False,
+    preserve_image_alt: bool = False,
+) -> list[Inline]:
+    name = (tag.name or "").lower()
+    if include_images and name in ("img", "picture"):
+        image = _image_from_tag(tag, base_url=base_url)
+        return [image] if image is not None else []
+    if name in ("img", "picture") and preserve_image_alt:
+        alt = _image_alt_text(tag)
+        return [Text(alt)] if alt else []
     if name in _SKIP_INLINE_TAGS:
         return []
     if name == "br":
         return [Text(" ")]
     if name in ("strong", "b"):
-        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        children = _extract_inlines(
+            tag,
+            base_url=base_url,
+            allow_links=allow_links,
+            include_images=include_images,
+            preserve_image_alt=preserve_image_alt,
+        )
         return [Strong(children)] if children else []
     if name in ("em", "i"):
-        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        children = _extract_inlines(
+            tag,
+            base_url=base_url,
+            allow_links=allow_links,
+            include_images=include_images,
+            preserve_image_alt=preserve_image_alt,
+        )
         return [Emphasis(children)] if children else []
     if name in ("s", "del", "strike"):
-        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        children = _extract_inlines(
+            tag,
+            base_url=base_url,
+            allow_links=allow_links,
+            include_images=include_images,
+            preserve_image_alt=preserve_image_alt,
+        )
         return [Strike(children)] if children else []
     if name in ("code", "kbd", "samp", "tt"):
-        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        children = _extract_inlines(
+            tag,
+            base_url=base_url,
+            allow_links=allow_links,
+            include_images=include_images,
+            preserve_image_alt=preserve_image_alt,
+        )
         return [InlineCode(children)] if children else []
     if name == "sub":
-        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        children = _extract_inlines(
+            tag,
+            base_url=base_url,
+            allow_links=allow_links,
+            include_images=include_images,
+            preserve_image_alt=preserve_image_alt,
+        )
         return [Sub(children)] if children else []
     if name == "sup":
-        children = _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        children = _extract_inlines(
+            tag,
+            base_url=base_url,
+            allow_links=allow_links,
+            include_images=include_images,
+            preserve_image_alt=preserve_image_alt,
+        )
         return [Sup(children)] if children else []
     if name == "a":
         href = (tag.get("href") or "").strip()
         if allow_links and href:
             resolved = _resolve_link(href, base_url)
             if resolved:
-                children = _extract_inlines(tag, base_url=base_url, allow_links=False)
+                children = _extract_inlines(
+                    tag,
+                    base_url=base_url,
+                    allow_links=False,
+                    include_images=include_images,
+                    preserve_image_alt=include_images,
+                )
                 if children:
                     return [Link(resolved, children)]
                 return []
-        return _extract_inlines(tag, base_url=base_url, allow_links=False)
-    return _extract_inlines(tag, base_url=base_url, allow_links=allow_links)
+        return _extract_inlines(
+            tag,
+            base_url=base_url,
+            allow_links=False,
+            include_images=include_images,
+            preserve_image_alt=preserve_image_alt,
+        )
+    return _extract_inlines(
+        tag,
+        base_url=base_url,
+        allow_links=allow_links,
+        include_images=include_images,
+        preserve_image_alt=preserve_image_alt,
+    )
 
 
-def _extract_inlines(node: Tag, *, base_url: str, allow_links: bool = True) -> list[Inline]:
+def _extract_inlines(
+    node: Tag,
+    *,
+    base_url: str,
+    allow_links: bool = True,
+    include_images: bool = False,
+    preserve_image_alt: bool = False,
+) -> list[Inline]:
     result: list[Inline] = []
     for child in node.children:
         if isinstance(child, Comment):
@@ -818,7 +1078,15 @@ def _extract_inlines(node: Tag, *, base_url: str, allow_links: bool = True) -> l
                 _append_text(result, str(child))
             continue
         if isinstance(child, Tag):
-            result.extend(_inline_from_tag(child, base_url=base_url, allow_links=allow_links))
+            result.extend(
+                _inline_from_tag(
+                    child,
+                    base_url=base_url,
+                    allow_links=allow_links,
+                    include_images=include_images,
+                    preserve_image_alt=preserve_image_alt,
+                )
+            )
     return result
 
 
@@ -849,7 +1117,9 @@ def _extract_code_text(element: Tag) -> str:
     return "\n".join("" if not line.strip() else line[indent:] for line in lines)
 
 
-def _extract_list(tag: Tag, *, base_url: str) -> ListBlock:
+def _extract_list(
+    tag: Tag, *, base_url: str, include_images: bool = False
+) -> ListBlock:
     ordered = (tag.name or "").lower() == "ol"
     try:
         start = int(str(tag.get("start", "1")).strip())
@@ -871,19 +1141,45 @@ def _extract_list(tag: Tag, *, base_url: str) -> ListBlock:
                 continue
             name = (child.name or "").lower()
             if name in ("ul", "ol"):
-                nested_block = _extract_list(child, base_url=base_url)
+                nested_block = _extract_list(
+                    child, base_url=base_url, include_images=include_images
+                )
                 if nested_block.items:
                     nested.append(nested_block)
+            elif name in ("img", "picture"):
+                inlines.extend(
+                    _inline_from_tag(
+                        child,
+                        base_url=base_url,
+                        allow_links=True,
+                        include_images=include_images,
+                        preserve_image_alt=include_images,
+                    )
+                )
             elif name in _SKIP_INLINE_TAGS:
                 continue
             elif name in ("p", "div") and _has_block_children(child):
-                sub_inlines = _extract_inlines(child, base_url=base_url, allow_links=True)
+                sub_inlines = _extract_inlines(
+                    child,
+                    base_url=base_url,
+                    allow_links=True,
+                    include_images=include_images,
+                    preserve_image_alt=include_images,
+                )
                 if sub_inlines:
                     if inlines:
                         _append_text(inlines, " ")
                     inlines.extend(sub_inlines)
             else:
-                inlines.extend(_inline_from_tag(child, base_url=base_url, allow_links=True))
+                inlines.extend(
+                    _inline_from_tag(
+                        child,
+                        base_url=base_url,
+                        allow_links=True,
+                        include_images=include_images,
+                        preserve_image_alt=include_images,
+                    )
+                )
         result_items.append(
             ListItem(inlines=_normalize_inlines(inlines), children=nested)
         )
@@ -900,7 +1196,9 @@ def _int_attr(tag: Tag, name: str) -> int:
     return min(value, TABLE_MAX_SPAN)
 
 
-def _extract_table(table: Tag, *, base_url: str) -> TableBlock | None:
+def _extract_table(
+    table: Tag, *, base_url: str, include_images: bool = False
+) -> TableBlock | None:
     rows: list[TableRow] = []
     for row in table.find_all("tr"):
         if row.find_parent("table") is not table:
@@ -908,7 +1206,13 @@ def _extract_table(table: Tag, *, base_url: str) -> TableBlock | None:
         cells: list[TableCell] = []
         for cell in row.find_all(["th", "td"], recursive=False):
             inlines = _normalize_inlines(
-                _extract_inlines(cell, base_url=base_url, allow_links=True)
+                _extract_inlines(
+                    cell,
+                    base_url=base_url,
+                    allow_links=True,
+                    include_images=include_images,
+                    preserve_image_alt=include_images,
+                )
             )
             align = (cell.get("align") or "").strip().lower()
             cells.append(
@@ -926,7 +1230,11 @@ def _extract_table(table: Tag, *, base_url: str) -> TableBlock | None:
 
 
 def _walk_blocks(
-    container: Tag, *, base_url: str, include_h1: bool = False
+    container: Tag,
+    *,
+    base_url: str,
+    include_h1: bool = False,
+    include_images: bool = False,
 ) -> list[Block]:
     blocks: list[Block] = []
     inline_buffer: list[Inline] = []
@@ -951,6 +1259,30 @@ def _walk_blocks(
             continue
 
         name = (child.name or "").lower()
+        if include_images and name == "figure":
+            flush_inline()
+            picture = child.find("picture")
+            image_tag = picture if picture is not None else child.find("img")
+            figure_caption = child.find("figcaption")
+            caption = (
+                _element_text(figure_caption)
+                if figure_caption is not None
+                else ""
+            )
+            image = (
+                _image_from_tag(image_tag, base_url=base_url, caption=caption)
+                if image_tag is not None
+                else None
+            )
+            if image is not None:
+                blocks.append(image)
+                continue
+        if include_images and name in ("img", "picture"):
+            flush_inline()
+            image = _image_from_tag(child, base_url=base_url)
+            if image is not None:
+                blocks.append(image)
+            continue
         if name in _SKIP_TAGS:
             continue
         if name == "h1":
@@ -969,7 +1301,12 @@ def _walk_blocks(
         if name in ("h3", "h4", "h5", "h6"):
             flush_inline()
             inlines = _normalize_inlines(
-                _extract_inlines(child, base_url=base_url, allow_links=True)
+                _extract_inlines(
+                    child,
+                    base_url=base_url,
+                    allow_links=True,
+                    include_images=include_images,
+                )
             )
             if inlines:
                 blocks.append(Subtitle(inlines))
@@ -978,11 +1315,21 @@ def _walk_blocks(
             flush_inline()
             if _has_block_children(child):
                 blocks.extend(
-                    _walk_blocks(child, base_url=base_url, include_h1=include_h1)
+                    _walk_blocks(
+                        child,
+                        base_url=base_url,
+                        include_h1=include_h1,
+                        include_images=include_images,
+                    )
                 )
                 continue
             inlines = _normalize_inlines(
-                _extract_inlines(child, base_url=base_url, allow_links=True)
+                _extract_inlines(
+                    child,
+                    base_url=base_url,
+                    allow_links=True,
+                    include_images=include_images,
+                )
             )
             if inlines:
                 if len(inlines) == 1 and isinstance(inlines[0], Strong):
@@ -993,7 +1340,9 @@ def _walk_blocks(
             continue
         if name in ("ul", "ol"):
             flush_inline()
-            list_block = _extract_list(child, base_url=base_url)
+            list_block = _extract_list(
+                child, base_url=base_url, include_images=include_images
+            )
             if list_block.items:
                 blocks.append(list_block)
             continue
@@ -1005,14 +1354,21 @@ def _walk_blocks(
             continue
         if name == "table":
             flush_inline()
-            table_block = _extract_table(child, base_url=base_url)
+            table_block = _extract_table(
+                child, base_url=base_url, include_images=include_images
+            )
             if table_block is not None:
                 blocks.append(table_block)
             continue
         if name == "blockquote":
             flush_inline()
             blocks.extend(
-                _walk_blocks(child, base_url=base_url, include_h1=include_h1)
+                _walk_blocks(
+                    child,
+                    base_url=base_url,
+                    include_h1=include_h1,
+                    include_images=include_images,
+                )
             )
             continue
         if name == "hr":
@@ -1028,16 +1384,33 @@ def _walk_blocks(
             flush_inline()
             if _has_block_children(child):
                 blocks.extend(
-                    _walk_blocks(child, base_url=base_url, include_h1=include_h1)
+                    _walk_blocks(
+                        child,
+                        base_url=base_url,
+                        include_h1=include_h1,
+                        include_images=include_images,
+                    )
                 )
             else:
                 inlines = _normalize_inlines(
-                    _extract_inlines(child, base_url=base_url, allow_links=True)
+                    _extract_inlines(
+                        child,
+                        base_url=base_url,
+                        allow_links=True,
+                        include_images=include_images,
+                    )
                 )
                 if inlines:
                     blocks.append(Paragraph(inlines))
             continue
-        inline_buffer.extend(_inline_from_tag(child, base_url=base_url, allow_links=True))
+        inline_buffer.extend(
+            _inline_from_tag(
+                child,
+                base_url=base_url,
+                allow_links=True,
+                include_images=include_images,
+            )
+        )
 
     flush_inline()
     return blocks
@@ -1221,6 +1594,23 @@ def _parse_habr_article_url(url: str) -> _HabrArticleRef | None:
 def _normalize_part_number_digits(raw: str) -> str:
     """Normalize a decimal part number string: strip leading zeros, keep "0"."""
     return raw.lstrip("0") or "0"
+
+
+_HABR_BARE_ARTICLE_PATH_RE = re.compile(r"^/ru/articles/(?P<article_id>\d+)/?$")
+
+
+def _parse_habr_bare_article_id(url: str) -> str | None:
+    """Return the article id for a bare /ru/articles/<id>/ crawl seed URL."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    if (parts.hostname or "").lower() not in ("habr.com", "www.habr.com"):
+        return None
+    match = _HABR_BARE_ARTICLE_PATH_RE.match(parts.path)
+    return match.group("article_id") if match is not None else None
 
 
 def _parse_part_label_raw(text: str) -> tuple[str, str] | None:
@@ -1442,7 +1832,7 @@ def _extract_habr_chapter_links(
 
 
 def _extract_habr_article(
-    soup: BeautifulSoup, body: Tag, source_url: str
+    soup: BeautifulSoup, body: Tag, source_url: str, *, include_images: bool = False
 ) -> Article:
     base_url = _canonical_url(soup, source_url)
     h1 = None
@@ -1486,7 +1876,9 @@ def _extract_habr_article(
         if published is not None:
             published_text = _russian_date_text(published)
 
-    blocks = _walk_blocks(body, base_url=base_url, include_h1=True)
+    blocks = _walk_blocks(
+        body, base_url=base_url, include_h1=True, include_images=include_images
+    )
     if not any(not isinstance(block, SectionHeading) for block in blocks):
         raise ExtractionError("В найденном контейнере статьи нет текстового содержимого")
     chapters = _extract_habr_chapter_links(body, base_url)
@@ -1962,6 +2354,7 @@ def _build_book(
     *,
     client: httpx.Client | None,
     timeout: float,
+    include_images: bool = False,
 ) -> Book:
     refs = list(source_article.chapters)
     source_ref = _parse_habr_article_url(source_article.source_url)
@@ -2038,7 +2431,7 @@ def _build_book(
         html, final_url = _fetch_html_with_final_url(
             ref.url, timeout=timeout, client=client
         )
-        chapter = extract_article(html, final_url)
+        chapter = extract_article(html, final_url, include_images=include_images)
         _check_chapter_matches(chapter, ref.part, ref.title, ref.url)
         loaded_ref = _parse_habr_article_url(chapter.source_url)
         if loaded_ref is not None and _article_key(
@@ -2137,7 +2530,13 @@ def _find_semantic_root(soup: BeautifulSoup) -> Tag | None:
     return best[2] if best is not None else None
 
 
-def _extract_generic_article(soup: BeautifulSoup, root: Tag, source_url: str) -> Article:
+def _extract_generic_article(
+    soup: BeautifulSoup,
+    root: Tag,
+    source_url: str,
+    *,
+    include_images: bool = False,
+) -> Article:
     base_url = _canonical_url(soup, source_url)
     h1 = root.find("h1")
     title = _element_text(h1) if h1 is not None else ""
@@ -2155,7 +2554,7 @@ def _extract_generic_article(soup: BeautifulSoup, root: Tag, source_url: str) ->
         if element is not root:
             element.decompose()
 
-    blocks = _walk_blocks(root, base_url=base_url)
+    blocks = _walk_blocks(root, base_url=base_url, include_images=include_images)
     if not any(not isinstance(block, SectionHeading) for block in blocks):
         raise ExtractionError("В найденном контейнере статьи нет текстового содержимого")
 
@@ -2339,7 +2738,9 @@ def _extract_tilda_article(soup: BeautifulSoup, source_url: str) -> Article:
     )
 
 
-def extract_article(html: str, source_url: str) -> Article:
+def extract_article(
+    html: str, source_url: str, *, include_images: bool = False
+) -> Article:
     """Extract the main article content and metadata from HTML."""
     if not html or not html.strip():
         raise ExtractionError("Получен пустой HTML-документ")
@@ -2353,14 +2754,18 @@ def extract_article(html: str, source_url: str) -> Article:
 
     habr_body = soup.select_one(".article-formatted-body")
     if habr_body is not None:
-        return _extract_habr_article(soup, habr_body, source_url)
+        return _extract_habr_article(
+            soup, habr_body, source_url, include_images=include_images
+        )
 
     if _find_tilda_records(soup) is not None:
         return _extract_tilda_article(soup, source_url)
 
     root = _find_semantic_root(soup)
     if root is not None:
-        return _extract_generic_article(soup, root, source_url)
+        return _extract_generic_article(
+            soup, root, source_url, include_images=include_images
+        )
 
     raise ExtractionError(
         "Не удалось найти основной контент статьи: нет семантического контейнера article/main"
@@ -2373,6 +2778,77 @@ def extract_article(html: str, source_url: str) -> Article:
 
 def _qn(tag: str) -> str:
     return f"{{{FB2_NS}}}{tag}"
+
+
+def _normalize_image_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    netloc = host
+    if parts.port is not None and not (
+        (scheme == "http" and parts.port == 80)
+        or (scheme == "https" and parts.port == 443)
+    ):
+        netloc = f"{host}:{parts.port}"
+    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+
+
+def _image_binary_id(image: Image) -> str:
+    normalized = _normalize_image_url(image.src)
+    digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
+    return f"img-{digest}"
+
+
+def _iter_inline_images(inlines: Sequence[Inline]) -> Iterator[Image]:
+    for node in inlines:
+        if isinstance(node, Image):
+            yield node
+        elif isinstance(node, _INLINE_WRAPPERS):
+            yield from _iter_inline_images(node.children)
+
+
+def _iter_block_images(blocks: Sequence[Block]) -> Iterator[Image]:
+    for block in blocks:
+        if isinstance(block, Image):
+            yield block
+        elif isinstance(block, Paragraph):
+            yield from _iter_inline_images(block.inlines)
+        elif isinstance(block, Subtitle):
+            yield from _iter_inline_images(block.inlines)
+        elif isinstance(block, ListBlock):
+            for item in block.items:
+                yield from _iter_inline_images(item.inlines)
+                for child in item.children:
+                    yield from _iter_block_images([child])
+        elif isinstance(block, TableBlock):
+            for row in block.rows:
+                for cell in row.cells:
+                    yield from _iter_inline_images(cell.inlines)
+
+
+def _collect_binaries(blocks_list: Sequence[Sequence[Block]]) -> dict[str, tuple[str, bytes]]:
+    binaries: dict[str, tuple[str, bytes]] = {}
+    for blocks in blocks_list:
+        for image in _iter_block_images(blocks):
+            if image.data is None or not image.content_type:
+                continue
+            binary_id = _image_binary_id(image)
+            if binary_id not in binaries:
+                binaries[binary_id] = (image.content_type, image.data)
+    return binaries
+
+
+def _append_binaries(
+    root: etree._Element, binaries: dict[str, tuple[str, bytes]]
+) -> None:
+    for binary_id, (content_type, data) in binaries.items():
+        binary = etree.SubElement(root, _qn("binary"))
+        binary.set("id", binary_id)
+        binary.set("content-type", content_type)
+        binary.text = base64.b64encode(data).decode("ascii")
 
 
 def _append_text_node(parent: etree._Element, text: str) -> None:
@@ -2396,6 +2872,14 @@ def _append_inlines(
     for node in inlines:
         if isinstance(node, Text):
             _append_text_node(parent, node.text)
+        elif isinstance(node, Image):
+            if node.data is not None and node.content_type:
+                image = etree.SubElement(parent, _qn("image"))
+                image.set(f"{{{XLINK_NS}}}href", f"#{_image_binary_id(node)}")
+                if node.alt:
+                    image.set("alt", node.alt)
+            elif node.alt or node.caption:
+                _append_text_node(parent, node.alt or node.caption)
         elif isinstance(node, Strong):
             child = etree.SubElement(parent, _qn("strong"))
             _append_inlines(child, node.children)
@@ -2467,6 +2951,8 @@ def _inline_plain_text(inlines: list[Inline]) -> str:
     for node in inlines:
         if isinstance(node, Text):
             parts.append(node.text)
+        elif isinstance(node, Image):
+            parts.append(node.alt or node.caption)
         elif isinstance(node, _INLINE_WRAPPERS):
             parts.append(_inline_plain_text(node.children))
     return _normalize_space("".join(parts))
@@ -2656,8 +3142,30 @@ def _table_lines(block: TableBlock) -> list[str]:
     return lines
 
 
+def _render_image_block(parent: etree._Element, image: Image) -> None:
+    if image.data is not None and image.content_type:
+        paragraph = etree.SubElement(parent, _qn("p"))
+        element = etree.SubElement(paragraph, _qn("image"))
+        element.set(f"{{{XLINK_NS}}}href", f"#{_image_binary_id(image)}")
+        if image.alt:
+            element.set("alt", image.alt)
+        if image.caption:
+            etree.SubElement(parent, _qn("p")).text = image.caption
+        return
+    fallback = image.alt or image.caption
+    if fallback:
+        etree.SubElement(parent, _qn("p")).text = fallback
+    if image.caption and image.caption != image.alt:
+        etree.SubElement(parent, _qn("p")).text = image.caption
+
+
 def _render_block(parent: etree._Element, block: Block) -> None:
-    if isinstance(block, Paragraph):
+    if isinstance(block, Image):
+        _render_image_block(parent, block)
+    elif isinstance(block, Paragraph):
+        if len(block.inlines) == 1 and isinstance(block.inlines[0], Image):
+            _render_image_block(parent, block.inlines[0])
+            return
         paragraph = etree.SubElement(parent, _qn("p"))
         _append_inlines(paragraph, block.inlines)
     elif isinstance(block, Subtitle):
@@ -2786,6 +3294,7 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
             etree.SubElement(title_element, _qn("p")).text = section_title
         for block in blocks:
             _render_block(section, block)
+    _append_binaries(root, _collect_binaries([article.blocks]))
 
     return _serialize_fb2(root)
 
@@ -2862,8 +3371,1752 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
                 _render_block(nested_section, block)
             if not blocks:
                 etree.SubElement(nested_section, _qn("p"))
+    _append_binaries(
+        root, _collect_binaries([chapter.blocks for chapter in book.chapters])
+    )
 
     return _serialize_fb2(root)
+
+
+# ---------------------------------------------------------------------------
+# Markdown to HTML (minimal CommonMark/GFM subset for GitHub README files)
+
+
+_MD_ESCAPABLE = set(r"\`*_{}[]()#+-.!~|<>")
+_MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_MD_ATX_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
+_MD_SETEXT_RE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
+_MD_HR_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_MD_QUOTE_RE = re.compile(r"^ {0,3}>[ \t]?(.*)$")
+_MD_LIST_RE = re.compile(r"^([ \t]*)([-+*]|\d+[.)])[ \t]+(.*)$")
+
+
+def _md_plain_text(text: str) -> str:
+    value = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    value = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", value)
+    value = re.sub(r"[`*_~]", "", value)
+    return _normalize_space(value)
+
+
+def _md_find_closing(text: str, start: int, marker: str) -> int:
+    index = start
+    while True:
+        found = text.find(marker, index)
+        if found == -1:
+            return -1
+        if found > 0 and text[found - 1] == "\\":
+            index = found + len(marker)
+            continue
+        if found > start and text[found - 1].isspace():
+            index = found + len(marker)
+            continue
+        return found
+
+
+def _md_parse_bracket_link(
+    text: str, start: int
+) -> tuple[str, str, str, int] | None:
+    if start >= len(text) or text[start] != "[":
+        return None
+    depth = 0
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        index += 1
+    if depth != 0 or index >= len(text) or index + 1 >= len(text):
+        return None
+    if text[index + 1] != "(":
+        return None
+    label = text[start + 1 : index]
+    dest_start = index + 2
+    depth = 1
+    cursor = dest_start
+    while cursor < len(text):
+        char = text[cursor]
+        if char == "\\":
+            cursor += 2
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        cursor += 1
+    if depth != 0 or cursor >= len(text):
+        return None
+    spec = text[dest_start:cursor].strip()
+    title = ""
+    if spec.startswith("<"):
+        close = spec.find(">")
+        if close == -1:
+            return None
+        dest = spec[1:close]
+        rest = spec[close + 1 :].strip()
+    else:
+        match = re.match(r"^(\S+)(?:\s+(.*))?$", spec)
+        if match is None:
+            return None
+        dest = match.group(1)
+        rest = (match.group(2) or "").strip()
+    if rest:
+        if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in "\"'":
+            title = rest[1:-1]
+        elif len(rest) >= 2 and rest[0] == "(" and rest[-1] == ")":
+            title = rest[1:-1]
+    return label, dest, title, cursor + 1
+
+
+def _md_inline(text: str, resolver: Callable[[str, str], str | None]) -> str:
+    result: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\" and index + 1 < length and text[index + 1] in _MD_ESCAPABLE:
+            result.append(_html_escape(text[index + 1]))
+            index += 2
+            continue
+        if char == "`":
+            run = 1
+            while index + run < length and text[index + run] == "`":
+                run += 1
+            fence = "`" * run
+            end = text.find(fence, index + run)
+            if end != -1:
+                code = text[index + run : end]
+                if code.startswith(" ") and code.endswith(" ") and code.strip():
+                    code = code[1:-1]
+                result.append(f"<code>{_html_escape(code)}</code>")
+                index = end + run
+                continue
+            result.append(_html_escape(fence))
+            index += run
+            continue
+        if char == "!" and index + 1 < length and text[index + 1] == "[":
+            parsed = _md_parse_bracket_link(text, index + 1)
+            if parsed is not None:
+                label, dest, title, end = parsed
+                alt = _md_plain_text(label)
+                resolved = resolver("image", dest)
+                if resolved:
+                    attrs = f'src="{_html_escape(resolved)}" alt="{_html_escape(alt)}"'
+                    if title:
+                        attrs += f' title="{_html_escape(title)}"'
+                    result.append(f"<img {attrs}/>")
+                elif alt:
+                    result.append(_html_escape(alt))
+                index = end
+                continue
+        if char == "[":
+            parsed = _md_parse_bracket_link(text, index)
+            if parsed is not None:
+                label, dest, _title, end = parsed
+                label_html = _md_inline(
+                    label,
+                    lambda kind, href: (
+                        resolver("image", href) if kind == "image" else None
+                    ),
+                )
+                resolved = resolver("link", dest)
+                if resolved:
+                    result.append(
+                        f'<a href="{_html_escape(resolved)}">{label_html}</a>'
+                    )
+                else:
+                    result.append(label_html)
+                index = end
+                continue
+        if char == "<":
+            match = re.match(r"<((?:https?://|mailto:)[^<>\s]+)>", text[index:])
+            if match is not None:
+                url = match.group(1)
+                resolved = resolver("link", url)
+                if resolved:
+                    result.append(
+                        f'<a href="{_html_escape(resolved)}">{_html_escape(url)}</a>'
+                    )
+                else:
+                    result.append(_html_escape(url))
+                index += match.end()
+                continue
+            result.append("&lt;")
+            index += 1
+            continue
+        if char in "*_":
+            marker = char * 2 if text.startswith(char * 2, index) else char
+            if char == "_" and index > 0 and text[index - 1].isalnum():
+                result.append(_html_escape(marker))
+                index += len(marker)
+                continue
+            if index + len(marker) < length and text[index + len(marker)].isspace():
+                result.append(_html_escape(marker))
+                index += len(marker)
+                continue
+            end = _md_find_closing(text, index + len(marker), marker)
+            if end != -1 and end > index + len(marker):
+                inner = _md_inline(text[index + len(marker) : end], resolver)
+                tag = "strong" if len(marker) == 2 else "em"
+                result.append(f"<{tag}>{inner}</{tag}>")
+                index = end + len(marker)
+                continue
+            result.append(_html_escape(marker))
+            index += len(marker)
+            continue
+        if char == "~" and text.startswith("~~", index):
+            end = text.find("~~", index + 2)
+            if end != -1 and end > index + 2:
+                inner = _md_inline(text[index + 2 : end], resolver)
+                result.append(f"<s>{inner}</s>")
+                index = end + 2
+                continue
+        if char in "!~":
+            result.append(_html_escape(char))
+            index += 1
+            continue
+        plain_end = index + 1
+        while plain_end < length and text[plain_end] not in "\\`![*_~<":
+            plain_end += 1
+        result.append(_html_escape(text[index:plain_end]))
+        index = plain_end
+    return "".join(result)
+
+
+def _md_indent(line: str) -> int:
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def _md_dedent(line: str, width: int) -> str:
+    expanded = line.expandtabs(4)
+    removed = 0
+    while removed < width and expanded.startswith(" "):
+        expanded = expanded[1:]
+        removed += 1
+    return expanded
+
+
+def _md_list_match(line: str) -> re.Match[str] | None:
+    return _MD_LIST_RE.match(line)
+
+
+def _md_split_table_row(line: str) -> list[str]:
+    value = line.strip()
+    if value.startswith("|"):
+        value = value[1:]
+    if value.endswith("|") and not value.endswith("\\|"):
+        value = value[:-1]
+    cells: list[str] = []
+    current: list[str] = []
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == "\\" and index + 1 < len(value) and value[index + 1] == "|":
+            current.append("|")
+            index += 2
+            continue
+        if char == "|":
+            cells.append("".join(current).strip())
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    cells.append("".join(current).strip())
+    return cells
+
+
+def _md_is_table_separator(line: str) -> bool:
+    if "|" not in line:
+        return False
+    cells = _md_split_table_row(line)
+    if not cells:
+        return False
+    return all(re.fullmatch(r":?-{1,}:?", cell.strip()) for cell in cells)
+
+
+@dataclass(slots=True)
+class _MarkdownContext:
+    resolver: Callable[[str, str], str | None]
+    seen_h1: bool = False
+    title: str = ""
+
+
+def _md_heading(
+    level: int, content: str, ctx: _MarkdownContext
+) -> tuple[int, str]:
+    if level == 1:
+        if not ctx.seen_h1:
+            ctx.seen_h1 = True
+            ctx.title = _md_plain_text(content)
+            rendered_level = 1
+        else:
+            rendered_level = 2
+    else:
+        rendered_level = level
+    return rendered_level, _md_inline(content, ctx.resolver)
+
+
+def _md_starts_block(lines: list[str], index: int) -> bool:
+    line = lines[index]
+    if _MD_FENCE_RE.match(line) or _MD_ATX_RE.match(line) or _MD_HR_RE.match(line):
+        return True
+    if _MD_QUOTE_RE.match(line) or _md_list_match(line):
+        return True
+    if "|" in line and index + 1 < len(lines) and _md_is_table_separator(lines[index + 1]):
+        return True
+    return False
+
+
+def _md_render_paragraph(lines: list[str], ctx: _MarkdownContext) -> str:
+    parts: list[str] = []
+    for index, raw in enumerate(lines):
+        hard = raw.endswith("  ") or raw.endswith("\\")
+        if raw.endswith("  "):
+            content = raw[:-2].rstrip()
+        elif raw.endswith("\\"):
+            content = raw[:-1].rstrip()
+        else:
+            content = raw.strip()
+        parts.append(_md_inline(content, ctx.resolver))
+        if hard and index < len(lines) - 1:
+            parts.append("<br/>")
+        elif index < len(lines) - 1:
+            parts.append(" ")
+    return "".join(parts)
+
+
+def _md_render_table(
+    lines: list[str], index: int, ctx: _MarkdownContext
+) -> tuple[str, int]:
+    header = _md_split_table_row(lines[index])
+    separator = _md_split_table_row(lines[index + 1])
+    aligns: list[str | None] = []
+    for cell in separator:
+        cell = cell.strip()
+        if cell.startswith(":") and cell.endswith(":"):
+            aligns.append("center")
+        elif cell.endswith(":"):
+            aligns.append("right")
+        elif cell.startswith(":"):
+            aligns.append("left")
+        else:
+            aligns.append(None)
+    index += 2
+    rows: list[list[str]] = []
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip() or "|" not in line:
+            break
+        if _MD_FENCE_RE.match(line) or _MD_ATX_RE.match(line):
+            break
+        rows.append(_md_split_table_row(line))
+        index += 1
+
+    def cell_html(tag: str, text: str, column: int) -> str:
+        align = aligns[column] if column < len(aligns) else None
+        attr = f' align="{align}"' if align else ""
+        return f"<{tag}{attr}>{_md_inline(text, ctx.resolver)}</{tag}>"
+
+    html = ["<table><tr>"]
+    for column, text in enumerate(header):
+        html.append(cell_html("th", text, column))
+    html.append("</tr>")
+    for row in rows:
+        html.append("<tr>")
+        for column, text in enumerate(row):
+            html.append(cell_html("td", text, column))
+        html.append("</tr>")
+    html.append("</table>")
+    return "".join(html), index
+
+
+def _md_render_list(
+    lines: list[str], start: int, ctx: _MarkdownContext
+) -> tuple[str, int]:
+    first = _md_list_match(lines[start])
+    assert first is not None
+    base_indent = _md_indent(lines[start])
+    ordered = first.group(2)[0].isdigit()
+    if ordered:
+        start_number = int(re.match(r"\d+", first.group(2)).group(0))  # type: ignore[union-attr]
+    else:
+        start_number = 1
+    items: list[tuple[int, list[str]]] = []
+    current_indent = base_indent
+    current_lines: list[str] | None = None
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            look = index + 1
+            while look < len(lines) and not lines[look].strip():
+                look += 1
+            if look < len(lines):
+                next_match = _md_list_match(lines[look])
+                if (
+                    next_match is not None
+                    and _md_indent(lines[look]) >= base_indent
+                ) or _md_indent(lines[look]) >= current_indent:
+                    if current_lines is not None:
+                        current_lines.append("")
+                    index += 1
+                    continue
+            break
+        match = _md_list_match(line)
+        indent = _md_indent(line)
+        if match is not None and indent == base_indent:
+            if current_lines is not None:
+                items.append((current_indent, current_lines))
+            marker = match.group(2)
+            current_indent = base_indent + len(marker) + 1
+            current_lines = [match.group(3)]
+            index += 1
+            continue
+        if match is not None and indent < base_indent:
+            break
+        if current_lines is None:
+            break
+        if match is not None and indent > base_indent:
+            current_lines.append(line)
+            index += 1
+            continue
+        if indent > base_indent:
+            current_lines.append(_md_dedent(line, current_indent))
+            index += 1
+            continue
+        break
+    if current_lines is not None:
+        items.append((current_indent, current_lines))
+
+    tag = "ol" if ordered else "ul"
+    start_attr = f' start="{start_number}"' if ordered and start_number != 1 else ""
+    html = [f"<{tag}{start_attr}>"]
+    for content_indent, item_lines in items:
+        nested_parts: list[str] = []
+        text_lines: list[str] = []
+        item_index = 1
+        while item_index < len(item_lines):
+            line = item_lines[item_index]
+            if _md_list_match(line) is not None:
+                if text_lines:
+                    nested_parts.append(
+                        f"<p>{_md_render_paragraph(text_lines, ctx)}</p>"
+                    )
+                    text_lines = []
+                nested_html, next_index = _md_render_list(item_lines, item_index, ctx)
+                nested_parts.append(nested_html)
+                item_index = next_index
+                continue
+            text_lines.append(line)
+            item_index += 1
+        if text_lines:
+            text_html = _md_render_paragraph(
+                [line for line in text_lines if line.strip()], ctx
+            )
+        else:
+            text_html = ""
+        first_html = _md_inline(item_lines[0], ctx.resolver)
+        pieces = [first_html]
+        if text_html:
+            pieces.append(" ")
+            pieces.append(text_html)
+        html.append("<li>" + "".join(pieces) + "".join(nested_parts) + "</li>")
+    html.append(f"</{tag}>")
+    return "".join(html), index
+
+
+def _md_render_blocks(lines: list[str], ctx: _MarkdownContext) -> str:
+    blocks: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+        fence = _MD_FENCE_RE.match(line)
+        if fence is not None:
+            marker = fence.group(1)
+            fence_char = marker[0]
+            fence_len = len(marker)
+            info = fence.group(2).strip()
+            index += 1
+            code_lines: list[str] = []
+            close_re = re.compile(
+                rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            )
+            while index < len(lines):
+                if close_re.match(lines[index]):
+                    index += 1
+                    break
+                code_lines.append(lines[index])
+                index += 1
+            lang = info.split()[0] if info else ""
+            cls = f' class="language-{_html_escape(lang)}"' if lang else ""
+            code = _html_escape("\n".join(code_lines))
+            blocks.append(f"<pre><code{cls}>{code}</code></pre>")
+            continue
+        atx = _MD_ATX_RE.match(line)
+        if atx is not None:
+            level = len(atx.group(1))
+            rendered_level, content_html = _md_heading(level, atx.group(2), ctx)
+            blocks.append(f"<h{rendered_level}>{content_html}</h{rendered_level}>")
+            index += 1
+            continue
+        if (
+            line.strip()
+            and index + 1 < len(lines)
+            and _MD_SETEXT_RE.match(lines[index + 1])
+            and not _md_starts_block(lines, index)
+            and "|" not in line
+        ):
+            marker = lines[index + 1].strip()[0]
+            level = 1 if marker == "=" else 2
+            rendered_level, content_html = _md_heading(level, line.strip(), ctx)
+            blocks.append(f"<h{rendered_level}>{content_html}</h{rendered_level}>")
+            index += 2
+            continue
+        if _MD_HR_RE.match(line):
+            blocks.append("<hr/>")
+            index += 1
+            continue
+        quote = _MD_QUOTE_RE.match(line)
+        if quote is not None:
+            inner: list[str] = []
+            while index < len(lines):
+                quoted = _MD_QUOTE_RE.match(lines[index])
+                if quoted is not None:
+                    inner.append(quoted.group(1))
+                    index += 1
+                    continue
+                if (
+                    not lines[index].strip()
+                    and index + 1 < len(lines)
+                    and _MD_QUOTE_RE.match(lines[index + 1])
+                ):
+                    inner.append("")
+                    index += 1
+                    continue
+                break
+            blocks.append(
+                "<blockquote>"
+                + _md_render_blocks(inner, ctx)
+                + "</blockquote>"
+            )
+            continue
+        if "|" in line and index + 1 < len(lines) and _md_is_table_separator(lines[index + 1]):
+            html, index = _md_render_table(lines, index, ctx)
+            blocks.append(html)
+            continue
+        if _md_list_match(line) is not None:
+            html, index = _md_render_list(lines, index, ctx)
+            blocks.append(html)
+            continue
+        paragraph: list[str] = []
+        while index < len(lines):
+            if not lines[index].strip():
+                break
+            if paragraph and _md_starts_block(lines, index):
+                break
+            if (
+                paragraph
+                and index + 1 < len(lines)
+                and _MD_SETEXT_RE.match(lines[index + 1])
+            ):
+                break
+            paragraph.append(lines[index])
+            index += 1
+        if paragraph:
+            blocks.append(f"<p>{_md_render_paragraph(paragraph, ctx)}</p>")
+    return "\n".join(blocks)
+
+
+def _markdown_to_html(
+    markdown: str,
+    *,
+    fallback_title: str,
+    author: str,
+    resolver: Callable[[str, str], str | None],
+) -> tuple[str, str]:
+    normalized = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    ctx = _MarkdownContext(resolver=resolver)
+    body = _md_render_blocks(normalized.split("\n"), ctx)
+    title = ctx.title
+    if not ctx.seen_h1 or not title:
+        title = fallback_title
+        body = f"<h1>{_html_escape(title)}</h1>\n{body}"
+    html = (
+        '<!DOCTYPE html>\n<html lang="ru"><head><meta charset="utf-8">'
+        f'<meta property="og:title" content="{_html_escape(title)}">'
+        f'<meta name="author" content="{_html_escape(author)}">'
+        "</head><body><article>"
+        f"{body}"
+        "</article></body></html>"
+    )
+    return html, title
+
+
+# ---------------------------------------------------------------------------
+# Source adapters, GitHub README and bounded crawling
+
+
+@dataclass(frozen=True, slots=True)
+class ConversionResult:
+    xml: str
+    warnings: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceAdapter:
+    name: str
+    matches: Callable[[str | None], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class _GitHubRepo:
+    owner: str
+    repo: str
+
+    @property
+    def url(self) -> str:
+        return f"https://github.com/{self.owner}/{self.repo}"
+
+    @property
+    def slug(self) -> str:
+        return f"{self.owner}/{self.repo}"
+
+
+@dataclass(frozen=True, slots=True)
+class _GitHubDoc:
+    repo: _GitHubRepo
+    ref: str
+    path: str
+
+    @property
+    def blob_url(self) -> str:
+        encoded = quote(self.path, safe="/")
+        return f"{self.repo.url}/blob/{self.ref}/{encoded}"
+
+    @property
+    def raw_url(self) -> str:
+        encoded = quote(self.path, safe="/")
+        return (
+            f"https://raw.githubusercontent.com/{self.repo.owner}/"
+            f"{self.repo.repo}/{self.ref}/{encoded}"
+        )
+
+
+def _parse_github_repo_url(url: str) -> _GitHubRepo | None:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    if (parts.hostname or "").lower() not in ("github.com", "www.github.com"):
+        return None
+    segments = [unquote(segment) for segment in parts.path.split("/") if segment]
+    if len(segments) != 2:
+        return None
+    owner, repo = segments
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    if not owner or not repo or owner in (".", "..") or repo in (".", ".."):
+        return None
+    return _GitHubRepo(owner=owner, repo=repo)
+
+
+def _is_github_source(url: str | None) -> bool:
+    return url is not None and _parse_github_repo_url(url) is not None
+
+
+def _is_habr_source(url: str | None) -> bool:
+    if url is None:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (parts.hostname or "").lower() in ("habr.com", "www.habr.com")
+
+
+_GITHUB_ADAPTER = _SourceAdapter("github", _is_github_source)
+_HABR_ADAPTER = _SourceAdapter("habr", _is_habr_source)
+_GENERIC_ADAPTER = _SourceAdapter("generic", lambda _url: True)
+
+
+def _detect_adapter(url: str | None) -> _SourceAdapter:
+    if _GITHUB_ADAPTER.matches(url):
+        return _GITHUB_ADAPTER
+    if _HABR_ADAPTER.matches(url):
+        return _HABR_ADAPTER
+    return _GENERIC_ADAPTER
+
+
+@contextmanager
+def _use_client(
+    client: httpx.Client | None, timeout: float
+) -> Iterator[httpx.Client]:
+    if client is not None:
+        yield client
+        return
+    with httpx.Client(follow_redirects=True, timeout=timeout) as http_client:
+        yield http_client
+
+
+class _CrawlSession:
+    """Sequential bounded page fetcher shared by Habr and GitHub crawls."""
+
+    def __init__(
+        self,
+        *,
+        client: httpx.Client,
+        timeout: float,
+        sleep: Callable[[float], None] | None = None,
+        monotonic: Callable[[], float] | None = None,
+    ) -> None:
+        self.client = client
+        self.timeout = timeout
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._last_request: dict[str, float] = {}
+        self.total_bytes = 0
+
+    def _now(self) -> float:
+        return (self._monotonic or time.monotonic)()
+
+    def _sleep_for(self, seconds: float) -> None:
+        (self._sleep or time.sleep)(seconds)
+
+    def _wait_for_host(self, url: str) -> None:
+        host = (urlsplit(url).hostname or "").lower()
+        now = self._now()
+        last = self._last_request.get(host)
+        if last is not None:
+            elapsed = now - last
+            if elapsed < CRAWL_MIN_DELAY:
+                self._sleep_for(CRAWL_MIN_DELAY - elapsed)
+                now = self._now()
+        self._last_request[host] = now
+
+    def fetch_text(
+        self,
+        url: str,
+        *,
+        accept: str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        optional: bool = False,
+        allowed_hosts: frozenset[str] | None = None,
+    ) -> tuple[str, str] | None:
+        display_url = _display_url(url)
+        if not is_http_url(url):
+            raise FetchError(
+                "Поддерживаются только корректные HTTP(S)-URL: "
+                f"{display_url}"
+            )
+        if allowed_hosts is not None:
+            start_host = (urlsplit(url).hostname or "").lower()
+            if not _host_allowed(start_host, allowed_hosts, allow_www=True):
+                raise _CrossHostRedirectError(
+                    f"Недопустимый хост {start_host or 'не указан'} для обхода: "
+                    f"{display_url}"
+                )
+        self._wait_for_host(url)
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": accept,
+            "Accept-Language": "ru,en;q=0.8",
+        }
+        try:
+            with self.client.stream(
+                "GET",
+                url,
+                headers=headers,
+                timeout=self.timeout,
+                follow_redirects=True,
+            ) as response:
+                if allowed_hosts is not None:
+                    checked_urls = [
+                        *(history.url for history in response.history),
+                        response.url,
+                    ]
+                    for checked_url in checked_urls:
+                        final_host = (checked_url.host or "").lower()
+                        if not _host_allowed(
+                            final_host, allowed_hosts, allow_www=True
+                        ):
+                            raise _CrossHostRedirectError(
+                                f"Запрос {display_url} перенаправлен на неразрешённый "
+                                f"домен {final_host or 'не указан'}"
+                            )
+                status = response.status_code
+                if status == 404 and optional:
+                    return None
+                if not (200 <= status < 300):
+                    reason = f" {response.reason_phrase}" if response.reason_phrase else ""
+                    raise FetchError(
+                        f"Не удалось загрузить {display_url}: сервер вернул "
+                        f"HTTP {status}{reason}"
+                    )
+                chunks: list[bytes] = []
+                page_bytes = 0
+                for chunk in response.iter_bytes():
+                    page_bytes += len(chunk)
+                    if page_bytes > CRAWL_MAX_PAGE_BYTES:
+                        raise CrawlLimitError(
+                            "Превышен лимит размера страницы "
+                            f"({CRAWL_MAX_PAGE_BYTES // (1024 * 1024)} MiB): "
+                            f"{display_url}"
+                        )
+                    self.total_bytes += len(chunk)
+                    if self.total_bytes > CRAWL_MAX_TOTAL_BYTES:
+                        raise CrawlLimitError(
+                            "Превышен суммарный лимит HTML/Markdown-байтов обхода "
+                            f"({CRAWL_MAX_TOTAL_BYTES // (1024 * 1024)} MiB)"
+                        )
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                encoding = response.encoding
+                try:
+                    text = raw.decode(encoding) if encoding else _decode_url_bytes(raw)
+                except (LookupError, UnicodeDecodeError):
+                    text = _decode_url_bytes(raw)
+                final_url = _display_url(str(response.url))
+        except (CrawlLimitError, _CrossHostRedirectError):
+            raise
+        except httpx.TimeoutException as exc:
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: превышен таймаут "
+                f"({self.timeout:g} с)"
+            ) from exc
+        except httpx.InvalidURL as exc:
+            raise FetchError(
+                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
+            ) from exc
+        except (UnicodeError, ValueError) as exc:
+            raise FetchError(
+                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: {_display_url(str(exc))}"
+            ) from exc
+        if not text.strip():
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: получен пустой документ"
+            )
+        return text, final_url
+
+
+def _resolve_repo_relative(path: str) -> str | None:
+    if "\\" in path:
+        path = path.replace("\\", "/")
+    if path.startswith("/"):
+        joined = path.lstrip("/")
+    else:
+        joined = path
+    if not joined:
+        return ""
+    normalized = posixpath.normpath(joined)
+    if normalized == ".":
+        return ""
+    if (
+        normalized == ".."
+        or normalized.startswith("../")
+        or normalized.startswith("/")
+    ):
+        return None
+    return normalized
+
+
+def _resolve_markdown_href(
+    kind: str,
+    href: str,
+    *,
+    doc: _GitHubDoc,
+    warnings: list[str],
+) -> str | None:
+    value = href.strip()
+    if not value or value.startswith("#"):
+        return None
+    lower = value.lower()
+    if lower.startswith(("javascript:", "data:", "vbscript:")):
+        return None
+    if lower.startswith("mailto:"):
+        return value if kind == "link" else None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme:
+        if parts.scheme.lower() in ("http", "https") and parts.netloc:
+            return value
+        return None
+    if parts.netloc:
+        return None
+    raw_path = unquote(parts.path)
+    base = "" if raw_path.startswith("/") else posixpath.dirname(doc.path)
+    candidate = raw_path.lstrip("/") if raw_path.startswith("/") else (
+        posixpath.join(base, raw_path) if base else raw_path
+    )
+    normalized = _resolve_repo_relative(candidate)
+    if normalized is None:
+        warnings.append(
+            f"Пропущена ссылка за пределы репозитория: {value}"
+        )
+        return None
+    suffix = ""
+    if parts.query:
+        suffix += f"?{parts.query}"
+    if parts.fragment:
+        suffix += f"#{parts.fragment}"
+    encoded = quote(normalized, safe="/")
+    if kind == "image":
+        if not normalized:
+            return None
+        return (
+            f"https://raw.githubusercontent.com/{doc.repo.owner}/{doc.repo.repo}/"
+            f"{doc.ref}/{encoded}{suffix}"
+        )
+    if not normalized and not raw_path:
+        return f"{doc.repo.url}{suffix}"
+    if raw_path.endswith("/") or not normalized:
+        tree = f"{doc.repo.url}/tree/{doc.ref}"
+        if encoded:
+            tree += f"/{encoded}"
+        return f"{tree}{suffix}"
+    return f"{doc.repo.url}/blob/{doc.ref}/{encoded}{suffix}"
+
+
+def _parse_github_doc_link(
+    href: str, repo: _GitHubRepo, ref: str
+) -> str | None:
+    try:
+        parts = urlsplit(href)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    segments = [unquote(segment) for segment in parts.path.split("/") if segment]
+    path = ""
+    if host in ("github.com", "www.github.com"):
+        if len(segments) < 5 or segments[2].lower() != "blob":
+            return None
+        if (
+            segments[0].casefold() != repo.owner.casefold()
+            or segments[1].casefold() != repo.repo.casefold()
+            or segments[3] != ref
+        ):
+            return None
+        path = "/".join(segments[4:])
+    elif host == "raw.githubusercontent.com":
+        if len(segments) < 4:
+            return None
+        if (
+            segments[0].casefold() != repo.owner.casefold()
+            or segments[1].casefold() != repo.repo.casefold()
+            or segments[2] != ref
+        ):
+            return None
+        path = "/".join(segments[3:])
+    else:
+        return None
+    normalized = _resolve_repo_relative(path)
+    if not normalized:
+        return None
+    if not normalized.lower().endswith((".md", ".markdown")):
+        return None
+    return normalized
+
+
+def _iter_inline_links(nodes: Sequence[Inline]) -> Iterator[Link]:
+    for node in nodes:
+        if isinstance(node, Link):
+            yield node
+            yield from _iter_inline_links(node.children)
+        elif isinstance(node, _INLINE_WRAPPERS):
+            yield from _iter_inline_links(node.children)
+
+
+def _iter_block_links(blocks: Sequence[Block]) -> Iterator[Link]:
+    for block in blocks:
+        if isinstance(block, Paragraph):
+            yield from _iter_inline_links(block.inlines)
+        elif isinstance(block, Subtitle):
+            yield from _iter_inline_links(block.inlines)
+        elif isinstance(block, ListBlock):
+            for item in block.items:
+                yield from _iter_inline_links(item.inlines)
+                for child in item.children:
+                    yield from _iter_block_links([child])
+        elif isinstance(block, TableBlock):
+            for row in block.rows:
+                for cell in row.cells:
+                    yield from _iter_inline_links(cell.inlines)
+
+
+def _github_article(
+    doc: _GitHubDoc,
+    markdown: str,
+    *,
+    source_url: str,
+    include_images: bool,
+    warnings: list[str],
+) -> Article:
+    fallback_title = doc.repo.slug if doc.path.lower() == "readme.md" else (
+        posixpath.splitext(posixpath.basename(doc.path))[0] or doc.path
+    )
+
+    def resolver(kind: str, href: str) -> str | None:
+        return _resolve_markdown_href(kind, href, doc=doc, warnings=warnings)
+
+    html, _title = _markdown_to_html(
+        markdown,
+        fallback_title=fallback_title,
+        author=doc.repo.owner,
+        resolver=resolver,
+    )
+    return extract_article(html, source_url, include_images=include_images)
+
+
+def _discover_github_readme(
+    session: _CrawlSession, repo: _GitHubRepo
+) -> tuple[str, str, str]:
+    names = ("README.md", "readme.md", "Readme.md", "README.markdown", "README.MD")
+    # Default branch detection is intentionally simple: try main, then master.
+    for name in names:
+        for ref in ("main", "master"):
+            doc = _GitHubDoc(repo=repo, ref=ref, path=name)
+            result = session.fetch_text(
+                doc.raw_url,
+                accept="text/markdown,text/plain;q=0.9,*/*;q=0.5",
+                optional=True,
+                allowed_hosts=GITHUB_PAGE_HOSTS,
+            )
+            if result is not None:
+                return ref, name, result[0]
+    raise FetchError(
+        f"Не удалось найти README.md в репозитории {repo.slug} "
+        "(проверены ветки main и master)"
+    )
+
+
+def _unavailable_article(
+    url: str, *, reason: str, title: str = "Недоступный материал"
+) -> Article:
+    display_url = _display_url(url)
+    note = "Материал недоступен"
+    if reason:
+        note += f": {reason}"
+    return Article(
+        title=title,
+        author="",
+        published=None,
+        published_text="",
+        lang=DEFAULT_LANG,
+        genre=DEFAULT_GENRE,
+        source_url=display_url,
+        annotation=None,
+        blocks=[
+            Paragraph([Text(note)]),
+            Paragraph([Link(display_url, [Text(display_url)])]),
+        ],
+    )
+
+
+def _collection_book(
+    chapters: list[Article],
+    *,
+    title: str,
+    source_url: str,
+    lang: str = "",
+    genre: str = "",
+) -> Book:
+    authors: list[str] = []
+    for chapter in chapters:
+        author = chapter.author.strip()
+        if author and author not in authors:
+            authors.append(author)
+    if not authors:
+        authors.append(NEUTRAL_AUTHOR)
+    first = chapters[0]
+    return Book(
+        title=title or first.title,
+        authors=authors,
+        lang=lang or first.lang or DEFAULT_LANG,
+        genre=genre or first.genre or DEFAULT_GENRE,
+        source_url=source_url,
+        chapters=chapters,
+    )
+
+
+def _convert_github(
+    repo: _GitHubRepo,
+    *,
+    source_url: str,
+    crawl: bool,
+    images: bool,
+    client: httpx.Client | None,
+    timeout: float,
+    warnings: list[str],
+    extra_image_hosts: frozenset[str] = frozenset(),
+) -> ConversionResult:
+    with _use_client(client, timeout) as http_client:
+        session = _CrawlSession(client=http_client, timeout=timeout)
+        try:
+            ref, readme_path, readme_text = _discover_github_readme(session, repo)
+        except _CrossHostRedirectError as exc:
+            warnings.append(f"Недоступен документ {repo.url}: {exc}")
+            placeholder = _unavailable_article(
+                repo.url, reason=str(exc), title=repo.slug
+            )
+            if crawl:
+                book = _collection_book(
+                    [placeholder], title=placeholder.title, source_url=repo.url
+                )
+                return ConversionResult(render_book_fb2(book), warnings)
+            return ConversionResult(render_fb2(placeholder), warnings)
+        start_doc = _GitHubDoc(repo=repo, ref=ref, path=readme_path)
+        if not crawl:
+            article = _github_article(
+                start_doc,
+                readme_text,
+                source_url=repo.url,
+                include_images=images,
+                warnings=warnings,
+            )
+            articles = [article]
+            if images:
+                _process_images(
+                    articles,
+                    client=http_client,
+                    timeout=timeout,
+                    warnings=warnings,
+                    extra_image_hosts=extra_image_hosts,
+                    session=session,
+                )
+            return ConversionResult(render_fb2(article), warnings)
+
+        articles: list[Article] = []
+        queue: list[tuple[_GitHubDoc, int, str | None]] = [
+            (start_doc, 0, readme_text)
+        ]
+        scheduled: set[str] = {start_doc.path}
+        while queue:
+            doc, depth, preloaded = queue.pop(0)
+            if preloaded is not None:
+                markdown = preloaded
+            else:
+                try:
+                    fetched = session.fetch_text(
+                        doc.raw_url,
+                        accept="text/markdown,text/plain;q=0.9,*/*;q=0.5",
+                        allowed_hosts=GITHUB_PAGE_HOSTS,
+                    )
+                    assert fetched is not None
+                    markdown = fetched[0]
+                except CrawlLimitError:
+                    raise
+                except FetchError as exc:
+                    warnings.append(
+                        f"Недоступен документ {doc.blob_url}: {exc}"
+                    )
+                    articles.append(
+                        _unavailable_article(
+                            doc.blob_url,
+                            reason=str(exc),
+                            title=posixpath.basename(doc.path),
+                        )
+                    )
+                    continue
+            try:
+                article = _github_article(
+                    doc,
+                    markdown,
+                    source_url=repo.url if doc is start_doc else doc.blob_url,
+                    include_images=images,
+                    warnings=warnings,
+                )
+            except ExtractionError as exc:
+                if doc is start_doc:
+                    raise
+                warnings.append(f"Недоступен документ {doc.blob_url}: {exc}")
+                articles.append(
+                    _unavailable_article(
+                        doc.blob_url,
+                        reason=str(exc),
+                        title=posixpath.basename(doc.path),
+                    )
+                )
+                continue
+            articles.append(article)
+            if depth >= CRAWL_MAX_DEPTH:
+                continue
+            for link in _iter_block_links(article.blocks):
+                target_path = _parse_github_doc_link(link.href, repo, ref)
+                if target_path is None or target_path in scheduled:
+                    continue
+                if len(scheduled) >= CRAWL_MAX_DOCUMENTS:
+                    raise CrawlLimitError(
+                        "Превышен лимит документов обхода "
+                        f"({CRAWL_MAX_DOCUMENTS})"
+                    )
+                scheduled.add(target_path)
+                queue.append(
+                    (
+                        _GitHubDoc(repo=repo, ref=ref, path=target_path),
+                        depth + 1,
+                        None,
+                    )
+                )
+
+        if images:
+            _process_images(
+                articles,
+                client=http_client,
+                timeout=timeout,
+                warnings=warnings,
+                extra_image_hosts=extra_image_hosts,
+                session=session,
+            )
+        book = _collection_book(
+            articles,
+            title=articles[0].title,
+            source_url=repo.url,
+        )
+        return ConversionResult(render_book_fb2(book), warnings)
+
+
+# ---------------------------------------------------------------------------
+# Image downloading and processing
+
+
+class _ImageSkip(Exception):
+    pass
+
+
+class _ImageTooLarge(Exception):
+    pass
+
+
+_IMAGE_MIME_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg"}
+
+
+def _sniff_image_type(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return None
+
+
+def _host_allowed(
+    host: str, allowed_hosts: frozenset[str], *, allow_www: bool = False
+) -> bool:
+    normalized = host.lower()
+    if not normalized:
+        return False
+    if normalized in allowed_hosts:
+        return True
+    if allow_www:
+        if normalized.startswith("www.") and normalized[4:] in allowed_hosts:
+            return True
+        if f"www.{normalized}" in allowed_hosts:
+            return True
+    for entry in allowed_hosts:
+        if entry.startswith("*."):
+            suffix = entry[1:]
+            if normalized.endswith(suffix) and len(normalized) > len(suffix):
+                return True
+    return False
+
+
+def _normalize_image_hosts(values: Sequence[str] | None) -> frozenset[str]:
+    result: set[str] = set()
+    for raw in values or ():
+        value = str(raw).strip().lower()
+        if (
+            not value
+            or "://" in value
+            or any(char in value for char in "*/\\:@?#[]")
+            or any(char.isspace() for char in value)
+        ):
+            raise SourceError(
+                f"Некорректный хост для --image-host: {raw!r} "
+                "(ожидается точное имя хоста без схемы, порта и масок)"
+            )
+        with_scheme = f"https://{value}/"
+        if not is_http_url(with_scheme):
+            raise SourceError(
+                f"Некорректный хост для --image-host: {raw!r}"
+            )
+        parts = urlsplit(with_scheme)
+        if (parts.hostname or "").lower() != value or parts.path != "/":
+            raise SourceError(
+                f"Некорректный хост для --image-host: {raw!r}"
+            )
+        result.add(value)
+    return frozenset(result)
+
+
+def _fetch_image_bytes(
+    client: httpx.Client,
+    url: str,
+    *,
+    allowed_hosts: frozenset[str],
+    timeout: float,
+    max_bytes: int,
+    session: _CrawlSession | None = None,
+) -> tuple[bytes, str]:
+    current = url
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "image/jpeg,image/png,image/gif,image/*;q=0.5,*/*;q=0.2",
+    }
+    for _redirect in range(6):
+        if not is_http_url(current):
+            raise _ImageSkip("некорректный URL изображения")
+        parts = urlsplit(current)
+        host = (parts.hostname or "").lower()
+        if not _host_allowed(host, allowed_hosts):
+            raise _ImageSkip(f"домен {host} не разрешён")
+        if session is not None:
+            session._wait_for_host(current)
+        try:
+            with client.stream(
+                "GET",
+                current,
+                headers=headers,
+                timeout=timeout,
+                follow_redirects=False,
+            ) as response:
+                status = response.status_code
+                if status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location:
+                        raise _ImageSkip("редирект без Location")
+                    current = urljoin(current, location)
+                    continue
+                if not (200 <= status < 300):
+                    reason = (
+                        f" {response.reason_phrase}"
+                        if response.reason_phrase
+                        else ""
+                    )
+                    raise _ImageSkip(
+                        f"сервер вернул HTTP {status}{reason}"
+                    )
+                content_type = (
+                    (response.headers.get("content-type") or "")
+                    .split(";")[0]
+                    .strip()
+                    .lower()
+                )
+                content_type = _IMAGE_MIME_ALIASES.get(content_type, content_type)
+                is_generic_mime = content_type in IMAGE_GENERIC_MIME_TYPES
+                if not is_generic_mime and content_type not in IMAGE_ALLOWED_TYPES:
+                    raise _ImageSkip(
+                        f"неподдерживаемый тип {content_type or 'не указан'}"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise _ImageTooLarge
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+                actual_type = _sniff_image_type(data)
+                if actual_type is None:
+                    raise _ImageSkip("неподдерживаемая сигнатура изображения")
+                if not is_generic_mime and actual_type != content_type:
+                    raise _ImageSkip(
+                        f"тип {content_type} не совпадает с сигнатурой {actual_type}"
+                    )
+                return data, actual_type
+        except (_ImageSkip, _ImageTooLarge):
+            raise
+        except httpx.TimeoutException as exc:
+            raise _ImageSkip(
+                f"превышен таймаут ({timeout:g} с)"
+            ) from exc
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError) as exc:
+            raise _ImageSkip(f"ошибка загрузки: {exc}") from exc
+    raise _ImageSkip("слишком много редиректов")
+
+
+def _image_hosts_for_article(
+    source_url: str, extra_hosts: frozenset[str] = frozenset()
+) -> frozenset[str]:
+    try:
+        host = (urlsplit(source_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    hosts = set(IMAGE_EXTERNAL_ALLOWLIST)
+    hosts.update(extra_hosts)
+    if host in ("habr.com", "www.habr.com"):
+        hosts.update(IMAGE_HOSTS_BY_SITE["habr"])
+    elif host in ("github.com", "www.github.com", "raw.githubusercontent.com"):
+        hosts.update(IMAGE_HOSTS_BY_SITE["github"])
+    elif host:
+        hosts.add(host)
+    return frozenset(hosts)
+
+
+@dataclass(slots=True)
+class _ImageBudget:
+    count: int = 0
+    total_bytes: int = 0
+    exhausted: bool = False
+    cache: dict[str, tuple[bytes, str] | None] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _ImageProcessingContext:
+    client: httpx.Client
+    timeout: float
+    warnings: list[str]
+    budget: _ImageBudget
+    allowed_hosts: frozenset[str]
+    session: _CrawlSession
+
+
+def _resolve_image(
+    image: Image, ctx: _ImageProcessingContext
+) -> Image:
+    display = _display_url(image.src)
+    if not is_http_url(image.src):
+        ctx.warnings.append(
+            f"Пропущено изображение {display}: поддерживаются только HTTP(S)-URL"
+        )
+        return image
+    parts = urlsplit(image.src)
+    host = (parts.hostname or "").lower()
+    if not _host_allowed(host, ctx.allowed_hosts):
+        ctx.warnings.append(
+            f"Пропущено изображение {display}: домен {host} не разрешён"
+        )
+        return image
+    key = _normalize_image_url(image.src)
+    budget = ctx.budget
+    if key in budget.cache:
+        cached = budget.cache[key]
+        if cached is None:
+            return image
+        data, content_type = cached
+        return replace(image, data=data, content_type=content_type)
+    if budget.exhausted:
+        return image
+    if budget.count >= IMAGE_MAX_COUNT:
+        budget.exhausted = True
+        ctx.warnings.append(
+            f"Исчерпан лимит изображений ({IMAGE_MAX_COUNT}), "
+            "дальнейшие изображения пропущены"
+        )
+        return image
+    remaining = IMAGE_MAX_TOTAL_BYTES - budget.total_bytes
+    if remaining <= 0:
+        budget.exhausted = True
+        ctx.warnings.append(
+            "Исчерпан общий лимит размера изображений "
+            f"({IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
+            "дальнейшие изображения пропущены"
+        )
+        return image
+    limit = min(IMAGE_MAX_BYTES, remaining)
+    try:
+        data, content_type = _fetch_image_bytes(
+            ctx.client,
+            image.src,
+            allowed_hosts=ctx.allowed_hosts,
+            timeout=ctx.timeout,
+            max_bytes=limit,
+            session=ctx.session,
+        )
+    except _ImageTooLarge:
+        if remaining < IMAGE_MAX_BYTES:
+            budget.exhausted = True
+            budget.cache[key] = None
+            ctx.warnings.append(
+                "Исчерпан общий лимит размера изображений "
+                f"({IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
+                "дальнейшие изображения пропущены"
+            )
+            return image
+        budget.cache[key] = None
+        ctx.warnings.append(
+            f"Пропущено изображение {display}: превышен лимит "
+            f"{IMAGE_MAX_BYTES // (1024 * 1024)} MiB"
+        )
+        return image
+    except _ImageSkip as exc:
+        budget.cache[key] = None
+        ctx.warnings.append(f"Пропущено изображение {display}: {exc}")
+        return image
+    if budget.total_bytes + len(data) > IMAGE_MAX_TOTAL_BYTES:
+        budget.exhausted = True
+        budget.cache[key] = None
+        ctx.warnings.append(
+            "Исчерпан общий лимит размера изображений "
+            f"({IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
+            "дальнейшие изображения пропущены"
+        )
+        return image
+    budget.count += 1
+    budget.total_bytes += len(data)
+    budget.cache[key] = (data, content_type)
+    return replace(image, data=data, content_type=content_type)
+
+
+def _process_image_inlines(
+    inlines: list[Inline], ctx: _ImageProcessingContext
+) -> list[Inline]:
+    result: list[Inline] = []
+    for node in inlines:
+        if isinstance(node, Image):
+            result.append(_resolve_image(node, ctx))
+        elif isinstance(node, _INLINE_WRAPPERS):
+            result.append(
+                replace(
+                    node,
+                    children=_process_image_inlines(node.children, ctx),
+                )
+            )
+        else:
+            result.append(node)
+    return result
+
+
+def _process_image_blocks(
+    blocks: list[Block], ctx: _ImageProcessingContext
+) -> list[Block]:
+    result: list[Block] = []
+    for block in blocks:
+        if isinstance(block, Image):
+            result.append(_resolve_image(block, ctx))
+        elif isinstance(block, Paragraph):
+            result.append(
+                replace(
+                    block,
+                    inlines=_process_image_inlines(block.inlines, ctx),
+                )
+            )
+        elif isinstance(block, Subtitle):
+            result.append(
+                replace(
+                    block,
+                    inlines=_process_image_inlines(block.inlines, ctx),
+                )
+            )
+        elif isinstance(block, ListBlock):
+            items: list[ListItem] = []
+            for item in block.items:
+                items.append(
+                    replace(
+                        item,
+                        inlines=_process_image_inlines(item.inlines, ctx),
+                        children=[
+                            _process_image_blocks([child], ctx)[0]
+                            for child in item.children
+                        ],
+                    )
+                )
+            result.append(replace(block, items=items))
+        elif isinstance(block, TableBlock):
+            rows: list[TableRow] = []
+            for row in block.rows:
+                rows.append(
+                    TableRow(
+                        cells=[
+                            replace(
+                                cell,
+                                inlines=_process_image_inlines(
+                                    cell.inlines, ctx
+                                ),
+                            )
+                            for cell in row.cells
+                        ]
+                    )
+                )
+            result.append(replace(block, rows=rows))
+        else:
+            result.append(block)
+    return result
+
+
+def _process_images(
+    articles: list[Article],
+    *,
+    client: httpx.Client | None,
+    timeout: float,
+    warnings: list[str],
+    extra_image_hosts: frozenset[str] = frozenset(),
+    session: _CrawlSession | None = None,
+) -> None:
+    with _use_client(client, timeout) as http_client:
+        active_session = session or _CrawlSession(
+            client=http_client, timeout=timeout
+        )
+        budget = _ImageBudget()
+        for article in articles:
+            ctx = _ImageProcessingContext(
+                client=http_client,
+                timeout=timeout,
+                warnings=warnings,
+                budget=budget,
+                allowed_hosts=_image_hosts_for_article(
+                    article.source_url, extra_image_hosts
+                ),
+                session=active_session,
+            )
+            article.blocks = _process_image_blocks(article.blocks, ctx)
+
+
+# ---------------------------------------------------------------------------
+# Bounded Habr crawl
+
+
+def _convert_habr_crawl(
+    seed_url: str,
+    *,
+    images: bool,
+    client: httpx.Client | None,
+    timeout: float,
+    warnings: list[str],
+    preloaded_article: Article | None = None,
+    extra_image_hosts: frozenset[str] = frozenset(),
+) -> ConversionResult:
+    with _use_client(client, timeout) as http_client:
+        session = _CrawlSession(client=http_client, timeout=timeout)
+        if preloaded_article is not None:
+            seed_article = preloaded_article
+        else:
+            try:
+                fetched = session.fetch_text(
+                    seed_url,
+                    accept="text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                    allowed_hosts=HABR_PAGE_HOSTS,
+                )
+                assert fetched is not None
+                html, final_url = fetched
+                seed_article = extract_article(
+                    html, final_url, include_images=images
+                )
+            except CrawlLimitError:
+                raise
+            except _CrossHostRedirectError as exc:
+                warnings.append(f"Недоступна страница {seed_url}: {exc}")
+                placeholder = _unavailable_article(seed_url, reason=str(exc))
+                book = _collection_book(
+                    [placeholder], title=placeholder.title, source_url=seed_url
+                )
+                return ConversionResult(render_book_fb2(book), warnings)
+        seed_ref = _parse_habr_article_url(seed_article.source_url)
+        if seed_ref is None:
+            seed_ref = _parse_habr_article_url(seed_url)
+        allowed_blog: str | None
+        if seed_ref is not None:
+            allowed_blog = seed_ref.blog.casefold()
+            seed_key = _article_key(seed_ref.blog, seed_ref.article_id)
+        else:
+            bare_id = _parse_habr_bare_article_id(
+                seed_article.source_url
+            ) or _parse_habr_bare_article_id(seed_url)
+            if bare_id is None:
+                raise ExtractionError(
+                    "Стартовая страница обхода не является статьёй Habr: "
+                    f"{_display_url(seed_url)}"
+                )
+            first_ref = next(
+                (
+                    ref
+                    for link in _iter_block_links(seed_article.blocks)
+                    if (ref := _parse_habr_article_url(link.href)) is not None
+                ),
+                None,
+            )
+            allowed_blog = first_ref.blog.casefold() if first_ref is not None else None
+            seed_key = ("", bare_id)
+        scheduled: set[tuple[str, str]] = {seed_key}
+        queue: list[tuple[str, int, Article | None]] = [
+            (seed_article.source_url, 0, seed_article)
+        ]
+        chapters: list[Article] = []
+        while queue:
+            url, depth, preloaded = queue.pop(0)
+            if preloaded is not None:
+                article = preloaded
+            else:
+                try:
+                    fetched = session.fetch_text(
+                        url,
+                        accept=(
+                            "text/html,application/xhtml+xml;"
+                            "q=0.9,*/*;q=0.8"
+                        ),
+                        allowed_hosts=HABR_PAGE_HOSTS,
+                    )
+                    assert fetched is not None
+                    html, final_url = fetched
+                    article = extract_article(
+                        html, final_url, include_images=images
+                    )
+                except CrawlLimitError:
+                    raise
+                except (FetchError, ExtractionError) as exc:
+                    warnings.append(
+                        f"Недоступна страница {url}: {exc}"
+                    )
+                    chapters.append(
+                        _unavailable_article(url, reason=str(exc))
+                    )
+                    continue
+            chapters.append(article)
+            if depth >= CRAWL_MAX_DEPTH:
+                continue
+            for link in _iter_block_links(article.blocks):
+                ref = _parse_habr_article_url(link.href)
+                if ref is None:
+                    continue
+                if allowed_blog is not None and ref.blog.casefold() != allowed_blog:
+                    continue
+                key = _article_key(ref.blog, ref.article_id)
+                if key in scheduled:
+                    continue
+                if len(scheduled) >= CRAWL_MAX_DOCUMENTS:
+                    raise CrawlLimitError(
+                        "Превышен лимит документов обхода "
+                        f"({CRAWL_MAX_DOCUMENTS})"
+                    )
+                scheduled.add(key)
+                queue.append((ref.canonical_url, depth + 1, None))
+
+        if images:
+            _process_images(
+                chapters,
+                client=http_client,
+                timeout=timeout,
+                warnings=warnings,
+                extra_image_hosts=extra_image_hosts,
+                session=session,
+            )
+        book = _collection_book(
+            chapters,
+            title=seed_article.title,
+            source_url=seed_article.source_url,
+            lang=seed_article.lang,
+            genre=seed_article.genre,
+        )
+        return ConversionResult(render_book_fb2(book), warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -2927,23 +5180,132 @@ def resolve_output_path(
     return output_path
 
 
+def _remote_url_from_source(source: str) -> str | None:
+    raw = source.strip()
+    if not raw:
+        return None
+    if "://" in raw and not re.match(r"^[A-Za-z]:[\\/]", raw):
+        if is_http_url(raw):
+            return raw
+        return None
+    path = Path(raw)
+    if path.exists() and path.is_file() and path.suffix.lower() == ".url":
+        return read_url_file(path)
+    return None
+
+
+def convert_source(
+    source: str | Path,
+    *,
+    client: httpx.Client | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    crawl: bool = False,
+    images: bool = False,
+    image_hosts: Sequence[str] | None = None,
+    warnings: list[str] | None = None,
+) -> ConversionResult:
+    """Convert *source* and return FB2 XML together with warnings."""
+    if warnings is None:
+        warnings = []
+    extra_image_hosts = _normalize_image_hosts(image_hosts)
+    source_text = str(source).strip()
+    url = _remote_url_from_source(source_text)
+    adapter = _detect_adapter(url)
+    if adapter is _GITHUB_ADAPTER:
+        assert url is not None
+        repo = _parse_github_repo_url(url)
+        assert repo is not None
+        return _convert_github(
+            repo,
+            source_url=url,
+            crawl=crawl,
+            images=images,
+            client=client,
+            timeout=timeout,
+            warnings=warnings,
+            extra_image_hosts=extra_image_hosts,
+        )
+    if adapter is _HABR_ADAPTER and crawl and url is not None:
+        return _convert_habr_crawl(
+            url,
+            images=images,
+            client=client,
+            timeout=timeout,
+            warnings=warnings,
+            extra_image_hosts=extra_image_hosts,
+        )
+
+    html, source_url = _load_source_html(
+        source_text, timeout=timeout, client=client
+    )
+    article = extract_article(html, source_url, include_images=images)
+    if crawl and _parse_habr_article_url(article.source_url) is not None:
+        return _convert_habr_crawl(
+            article.source_url,
+            images=images,
+            client=client,
+            timeout=timeout,
+            warnings=warnings,
+            preloaded_article=article,
+            extra_image_hosts=extra_image_hosts,
+        )
+    if crawl:
+        warnings.append(
+            f"--crawl неприменим к источнику {_display_url(source_text)}: "
+            "обход требует HTTP(S)-страницы Habr или корня GitHub; "
+            "возвращена одиночная статья"
+        )
+    if article.chapters and not crawl:
+        book = _build_book(
+            article,
+            client=client,
+            timeout=timeout,
+            include_images=images,
+        )
+        if images:
+            _process_images(
+                book.chapters,
+                client=client,
+                timeout=timeout,
+                warnings=warnings,
+                extra_image_hosts=extra_image_hosts,
+            )
+        return ConversionResult(render_book_fb2(book), warnings)
+    if images:
+        _process_images(
+            [article],
+            client=client,
+            timeout=timeout,
+            warnings=warnings,
+            extra_image_hosts=extra_image_hosts,
+        )
+    return ConversionResult(render_fb2(article), warnings)
+
+
 def html_to_fb2(
     source: str | Path,
     *,
     client: httpx.Client | None = None,
     timeout: float = DEFAULT_TIMEOUT,
+    crawl: bool = False,
+    images: bool = False,
+    image_hosts: Sequence[str] | None = None,
 ) -> str:
     """Convert a page at *source* (.url path, URL, or local HTML) into FB2 XML.
 
     A Habr page that links a confirmed multi-part series is assembled into a
-    single book; otherwise the page is rendered as one article.
+    single book; otherwise the page is rendered as one article. ``crawl``
+    enables the bounded related-material crawl for Habr and the GitHub README
+    adapter; ``images`` opts in to embedding extracted images.
     """
-    html, source_url = _load_source_html(str(source), timeout=timeout, client=client)
-    article = extract_article(html, source_url)
-    if article.chapters:
-        book = _build_book(article, client=client, timeout=timeout)
-        return render_book_fb2(book)
-    return render_fb2(article)
+    return convert_source(
+        source,
+        client=client,
+        timeout=timeout,
+        crawl=crawl,
+        images=images,
+        image_hosts=image_hosts,
+    ).xml
 
 
 def save_fb2(
@@ -2953,11 +5315,24 @@ def save_fb2(
     client: httpx.Client | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     out_dir: str | Path = "Out",
+    crawl: bool = False,
+    images: bool = False,
+    image_hosts: Sequence[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> Path:
     """Convert *source*, atomically save the FB2 file, and return its path."""
     source_text = str(source).strip()
     output_path = resolve_output_path(source_text, output, out_dir=out_dir)
-    xml = html_to_fb2(source_text, client=client, timeout=timeout)
+    result = convert_source(
+        source_text,
+        client=client,
+        timeout=timeout,
+        crawl=crawl,
+        images=images,
+        image_hosts=image_hosts,
+        warnings=warnings,
+    )
+    xml = result.xml
     temp_path: Path | None = None
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)

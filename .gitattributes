@@ -1,0 +1,8 @@
+# Binary test fixtures must never undergo text/EOL conversion.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.avif binary
+*.ico binary
