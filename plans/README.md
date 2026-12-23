@@ -18,4 +18,5 @@
 | 0002 | [Устранение замечаний ревью конвертера](0002-review-remediations.md) | done |
 | 0003 | [Конвертация «Карманной книги по TypeScript» в FB2](0003-karmannaya-kniga-typescript.md) | done |
 | 0004 | [Устранение замечаний ревью Habr-книги](0004-review-remediations.md) | done |
-| 0005 | [Уточнение краевых случаев Habr-серий](0005-habr-review-followups.md) | todo |
+| 0005 | [Уточнение краевых случаев Habr-серий](0005-habr-review-followups.md) | done |
+| 0006 | [Устранение minor-замечаний ревью 0005](0006-minor-review-followups.md) | todo |
