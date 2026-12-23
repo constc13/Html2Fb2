@@ -1189,6 +1189,15 @@ class _HabrArticleRef:
     canonical_url: str
 
 
+@dataclass(frozen=True, slots=True)
+class _HabrPartCandidate:
+    part: str
+    title: str
+    url: str
+    blog: str
+    article_id: str
+
+
 def _parse_habr_article_url(url: str) -> _HabrArticleRef | None:
     try:
         parts = urlsplit(url)
@@ -1209,14 +1218,24 @@ def _parse_habr_article_url(url: str) -> _HabrArticleRef | None:
     return _HabrArticleRef(blog=blog, article_id=article_id, canonical_url=canonical)
 
 
-def _parse_part_label(text: str) -> tuple[int, str] | None:
+def _parse_part_label_raw(text: str) -> tuple[str, str] | None:
     match = _HABR_PART_LABEL_RE.match(_normalize_space(text))
     if match is None:
         return None
-    part = _parse_part_number(match.group(1))
-    if part is None:
+    part = match.group(1).lstrip("0") or "0"
+    if part == "0":
         return None
     return part, match.group(2).strip()
+
+
+def _parse_part_label(text: str) -> tuple[int, str] | None:
+    raw_label = _parse_part_label_raw(text)
+    if raw_label is None:
+        return None
+    part = _parse_part_number(raw_label[0])
+    if part is None:
+        return None
+    return part, raw_label[1]
 
 
 def _parse_part_title(title: str) -> tuple[int, str] | None:
@@ -1301,7 +1320,7 @@ def _extract_habr_chapter_links(
     carry a "Другие части" caption or link to at least two distinct parts.
     """
     source_ref = _parse_habr_article_url(base_url)
-    candidates: list[ChapterLink] = []
+    candidates: list[_HabrPartCandidate] = []
     for anchor in body.find_all("a", href=True):
         href = str(anchor.get("href") or "").strip()
         if not href:
@@ -1312,12 +1331,12 @@ def _extract_habr_chapter_links(
         ref = _parse_habr_article_url(resolved)
         if ref is None:
             continue
-        label = _parse_part_label(_element_text(anchor))
+        label = _parse_part_label_raw(_element_text(anchor))
         if label is None:
             continue
         part, title = label
         candidates.append(
-            ChapterLink(
+            _HabrPartCandidate(
                 part=part,
                 title=title,
                 url=resolved,
@@ -1329,60 +1348,75 @@ def _extract_habr_chapter_links(
         return []
     if source_ref is not None:
         candidates = [
-            link
-            for link in candidates
-            if link.blog.casefold() == source_ref.blog.casefold()
+            candidate
+            for candidate in candidates
+            if candidate.blog.casefold() == source_ref.blog.casefold()
         ]
     else:
         counts: dict[str, int] = {}
-        for link in candidates:
-            key = link.blog.casefold()
+        for candidate in candidates:
+            key = candidate.blog.casefold()
             counts[key] = counts.get(key, 0) + 1
         top_blog = max(counts, key=lambda key: counts[key])
         candidates = [
-            link for link in candidates if link.blog.casefold() == top_blog
+            candidate
+            for candidate in candidates
+            if candidate.blog.casefold() == top_blog
         ]
 
-    by_part: dict[int, ChapterLink] = {}
-    by_article: dict[tuple[str, str], ChapterLink] = {}
-    for link in candidates:
-        article_key = _article_key(link.blog, link.article_id)
-        existing_part = by_part.get(link.part)
+    by_part: dict[str, _HabrPartCandidate] = {}
+    by_article: dict[tuple[str, str], _HabrPartCandidate] = {}
+    for candidate in candidates:
+        article_key = _article_key(candidate.blog, candidate.article_id)
+        existing_part = by_part.get(candidate.part)
         existing_article = by_article.get(article_key)
         if existing_part is not None:
             if _article_key(
                 existing_part.blog, existing_part.article_id
             ) != article_key:
                 raise ExtractionError(
-                    f"Конфликт списка частей: часть {link.part} указывает "
+                    f"Конфликт списка частей: часть {candidate.part} указывает "
                     "на разные статьи"
                 )
-            if not _same_heading_text(existing_part.title, link.title):
+            if not _same_heading_text(existing_part.title, candidate.title):
                 raise ExtractionError(
-                    f"Конфликт списка частей: у части {link.part} разные названия"
-                )
-            continue
-        if existing_article is not None:
-            if existing_article.part != link.part:
-                raise ExtractionError(
-                    f"Конфликт списка частей: статья {link.article_id} указана "
-                    f"как части {existing_article.part} и {link.part}"
-                )
-            if not _same_heading_text(existing_article.title, link.title):
-                raise ExtractionError(
-                    f"Конфликт списка частей: у статьи {link.article_id} "
+                    f"Конфликт списка частей: у части {candidate.part} "
                     "разные названия"
                 )
             continue
-        by_part[link.part] = link
-        by_article[article_key] = link
+        if existing_article is not None:
+            if existing_article.part != candidate.part:
+                raise ExtractionError(
+                    f"Конфликт списка частей: статья {candidate.article_id} указана "
+                    f"как части {existing_article.part} и {candidate.part}"
+                )
+            if not _same_heading_text(existing_article.title, candidate.title):
+                raise ExtractionError(
+                    f"Конфликт списка частей: у статьи {candidate.article_id} "
+                    "разные названия"
+                )
+            continue
+        by_part[candidate.part] = candidate
+        by_article[article_key] = candidate
 
     distinct_parts = set(by_part)
     if len(distinct_parts) < 2 and not (
         distinct_parts and _body_has_other_parts_caption(body)
     ):
         return []
-    return [by_part[part] for part in sorted(by_part)]
+    chapters: dict[int, ChapterLink] = {}
+    for raw_part, candidate in by_part.items():
+        part = _parse_part_number(raw_part)
+        if part is None:
+            continue
+        chapters[part] = ChapterLink(
+            part=part,
+            title=candidate.title,
+            url=candidate.url,
+            blog=candidate.blog,
+            article_id=candidate.article_id,
+        )
+    return [chapters[part] for part in sorted(chapters)]
 
 
 def _extract_habr_article(
@@ -1473,6 +1507,9 @@ def _link_chapter_part(
     ref = _parse_habr_article_url(link.href)
     if ref is None:
         return None
+    article_key = _article_key(ref.blog, ref.article_id)
+    if article_key not in chapter_keys.values():
+        return None
     label = _parse_part_label(_inline_plain_text(link.children))
     if label is None:
         return None
@@ -1480,7 +1517,7 @@ def _link_chapter_part(
     key = chapter_keys.get(part)
     if key is None:
         return None
-    if _article_key(ref.blog, ref.article_id) != key:
+    if key != article_key:
         return None
     return part
 
