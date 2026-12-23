@@ -2,7 +2,7 @@
 
 - **Дата:** 2026-12-23
 - **Ветка:** `main`
-- **Последний коммит:** доставка 0016 (этот коммит, см. `git log -1`)
+- **Последний коммит:** доставка 0017 (этот коммит, см. `git log -1`)
 - **Рабочее дерево:** чистое
 - **Пуш:** выполнен; `main` синхронизирован с `origin/main`
 
@@ -20,7 +20,9 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
 скобок и смежные ссылки в очистке навигации, ZIP `xb`+NFC, POSIX job в CI)
 и `0016` (обход источников: `--crawl` Habr-иерархии и GitHub README-адаптер
 с единым FB2-сборником, opt-in `--images` с бюджетом) реализованы и
-проверены; 0010–0015 отмечены `done`.
+проверены; `0017` (устранение follow-up'ов 0016: ручные redirect'ы обхода,
+README discovery через GitHub API, табличные изображения без бинарников)
+реализован и проверен этим коммитом; 0010–0016 отмечены `done`.
 
 Итоговое поведение сборщика Habr-серий (`src/html2fb2/convert.py`):
 
@@ -72,6 +74,24 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
 - **Совместимость.** Запуск без новых флагов байт-идентичен базе на существующих
   fixtures (проверено хешами); Habr-книга без `--crawl` не изменена.
 
+Уточнения плана 0017:
+
+- **Ручные redirect'ы обхода.** `_CrawlSession.fetch_text` и чтение API-метаданных
+  следуют переходам вручную (`follow_redirects=False`): схема и хост проверяются
+  до каждого hop, между hop'ами — доменная пауза, максимум 5 переходов, `303`
+  продолжается GET; кросс-хост переход даёт `_CrossHostRedirectError` (заметка +
+  warning), запрос на неразрешённый хост не отправляется вовсе. Одиночные загрузки
+  и `_build_book` не менялись.
+- **README GitHub.** Быстрый путь main→master без изменений по запросам; при двух
+  404 — один вызов `api.github.com/repos/<owner>/<repo>/readme` (лимит метаданных
+  1 MiB, вне HTML-бюджета). `ref` берётся из query-параметра `ref` поля `url`
+  (или `_links.self`), поэтому ветки со слэшем (`feature/x`) корректны; `path`
+  валидируется (без ведущих `/`, `..`), `download_url` — перекрёстная проверка
+  хоста/репозитория и фолбэк. Перебор 5 имён × 2 ref удалён.
+- **Таблицы и `--images`.** Изображения в ячейках не скачиваются (alt остаётся в
+  ASCII-таблице, `<binary>` не создаётся); тот же URL вне таблицы встраивается
+  как раньше.
+
 ## Ключевые файлы
 
 - `src/html2fb2/convert.py` — Habr-извлечение, сборка книги, внутренние ссылки,
@@ -80,17 +100,18 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
 - `src/html2fb2/cli.py` — флаги `--crawl`, `--images`, `--image-host`.
 - `tests/test_habr.py` — 47 тестов по Habr-сценарию (офлайн, `MockTransport`).
 - `tests/test_github_adapter.py`, `test_habr_crawl.py`, `test_images.py`,
-  `test_cli_expansion.py` — 40 тестов расширения источников (офлайн).
+  `test_cli_expansion.py` — 59 тестов расширения источников и follow-up'ов
+  0016/0017 (офлайн).
 - `tests/fixtures/habr_part1.html`, `habr_part2.html`, `habr_part3.html`,
   `habr_single.html` — локальные fixtures.
-- `plans/0004-review-remediations.md` … `plans/0016-source-expansion.md` —
-  планы 0004–0016 (0004–0015 со статусом `done` и разделами «Результат»;
-  0016 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
+- `plans/0004-review-remediations.md` … `plans/0017-source-expansion-followups.md` —
+  планы 0004–0017 (0004–0016 со статусом `done` и разделами «Результат»;
+  0017 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
   критерий про список частей уточнён.
 
 ## Проверки
 
-- `uv run pytest -q` → `216 passed, 1 skipped` (полностью офлайн, Windows;
+- `uv run pytest -q` → `235 passed, 1 skipped` (полностью офлайн, Windows;
   полный suite на Linux не выполняется — `test_resolve_output_path_directory_with_trailing_separator`
   ждёт Windows-разделитель; CI-job `posix` поэтому запускает только
   `tests/test_fb_skill_scripts.py` → `14 passed`)
@@ -98,7 +119,13 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
   `validate_fb2.py` → `VALID`; `html2fb2 https://github.com/justxor/Harness_ru
   --crawl --images` → `VALID` (пропущенные SVG/внешние — warnings в stderr).
 - Байт-совместимость дефолта: вывод без новых флагов хеш-в-хеш равен базе
-  `2a195b6` на `pytex_article.html`/`semantic_article.html`.
+  `2a195b6` на `pytex_article.html`/`semantic_article.html` (и подтверждено
+  повторно против `98e9934` после плана 0017).
+- Live-проверки плана 0017 (вне CI): `https://github.com/justxor/Harness_ru` —
+  README за 1 запрос без GitHub API, `validate_fb2.py` → `VALID`;
+  `habr.com/ru/articles/1076594/ --crawl --images` → `VALID`; форма ответа
+  `api.github.com/repos/justxor/Harness_ru/readme` (`name`/`path`/`download_url`/
+  `url?ref=`) сверена с парсером.
 - `uv run html2fb2 "In\Карманная книга по TypeScript.url"` → файл собран;
   `validate_fb2.py` → `VALID`
 - Независимый аудит FB2: 8 верхних секций `part-1`…`part-8`; ровно 8
@@ -150,20 +177,23 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
   GitHub-адаптер, изображения) → `DONE`; Reviewer
   `opencode-go/minimax-m3.1-flash` → раунд 1 `CHANGES_REQUESTED` (3 major),
   раунды 2–3 `ACCEPT`.
+- План 0017: Coder `opencode-go/deepseek-v4.1-flash`, 2 итерации → `DONE`;
+  Reviewer `opencode-go/minimax-m3.1-flash` → раунд 1 `ACCEPT` (6 minor,
+  два кодовых закрыты итерацией 2, остальные — тексты плана/`HANDOFF` и
+  follow-up'ы 0018).
 
 ## Остаточные замечания / follow-up
 
-- Обход страниц следует redirect через `follow_redirects=True`: хост проверяется
-  после перехода — заголовок чужого хоста запрашивается, тело не читается и не
-  включается; полный запрет требует ручного redirect-цикла.
-- README discovery — перебор имён×ref (до 10 HEAD-подобных 404-запросов);
-  дешевле HEAD-probe или GitHub API.
-- `convert.py` ~5300 строк: markdown-конвертер, crawl-сессию и image-пайплайн
-  стоит разнести по модулям при следующем крупном изменении.
-- Картинка только в таблице при `--images` даёт неиспользуемый `<binary>`
-  (таблица рендерится ASCII) — допустимо по XSD.
+- Декомпозиция `convert.py` (~5400 строк): markdown-конвертер, crawl-сессию
+  (`fetch_text`/`fetch_bytes` — дедуп похожих циклов) и image-пайплайн стоит
+  разнести по модулям (план 0018).
+- Критерий «ни один запрос вне allowed_hosts» выполнен для `_CrawlSession`
+  (обход); сид `--crawl` по URL вне Habr/GitHub грузится предсуществующим
+  одиночным загрузчиком `follow_redirects=True` (вне объёма 0017).
+- Анонимный GitHub API имеет rate limit; к нему обращаемся только при двух
+  404 быстрого пути, при 403 ошибка текстовая и понятна.
 - Поддержка прочих сайтов, произвольных GitHub-страниц (не корень репо),
-  авторизованного контента и видео — вне объёма планов 0003–0016.
+  авторизованного контента и видео — вне объёма планов 0003–0017.
 
 ## Как продолжить
 

@@ -603,6 +603,85 @@ def test_image_alt_is_preserved_only_with_images_flag(
         assert alt in combined
 
 
+def test_image_only_in_table_is_not_downloaded_with_images_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    freezetime(monkeypatch)
+    records: list[str] = []
+    media_url = "https://example.com/img/table.png"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == PAGE_URL:
+            return httpx.Response(
+                200,
+                text=make_page(
+                    "<table><tr><th>Колонка</th></tr>"
+                    '<tr><td><img src="/img/table.png" alt="Альт таблицы">'
+                    "</td></tr></table>"
+                ),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        if url == media_url:
+            return image_response(PNG, "image/png", request)
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(PAGE_URL, client=client, images=True)
+
+    validate_against_xsd(result.xml)
+    root = parse_fb2(result.xml)
+    assert records == [PAGE_URL]
+    assert media_url not in records
+    assert root.xpath("./fb:binary | .//fb:image", namespaces=NS) == []
+    body_text = normalize_text("".join(root.xpath("./fb:body//text()", namespaces=NS)))
+    assert "Альт таблицы" in body_text
+    assert not any("изображение" in warning for warning in result.warnings)
+
+
+def test_same_image_url_in_paragraph_and_table_downloaded_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    freezetime(monkeypatch)
+    records: list[str] = []
+    media_url = "https://example.com/img/a.png"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == PAGE_URL:
+            return httpx.Response(
+                200,
+                text=make_page(
+                    '<p>Абзац <img src="/img/a.png" alt="Альт абзаца"> конец.</p>'
+                    "<table><tr><td>"
+                    '<img src="/img/a.png" alt="Альт таблицы">'
+                    "</td></tr></table>"
+                ),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        if url == media_url:
+            return image_response(PNG, "image/png", request)
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(PAGE_URL, client=client, images=True)
+
+    validate_against_xsd(result.xml)
+    root = parse_fb2(result.xml)
+    assert records == [PAGE_URL, media_url]
+    assert records.count(media_url) == 1
+    assert len(root.xpath("./fb:binary", namespaces=NS)) == 1
+    assert root.xpath(".//fb:p//fb:image", namespaces=NS)
+    image_alts = root.xpath(".//fb:image/@alt", namespaces=NS)
+    assert "Альт абзаца" in image_alts
+    body_text = normalize_text("".join(root.xpath("./fb:body//text()", namespaces=NS)))
+    assert "Альт таблицы" in body_text
+
+
 def test_markdown_nested_image_in_link_warns_and_preserves_alt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
