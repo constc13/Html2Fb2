@@ -20,3 +20,4 @@
 | 0004 | [Устранение замечаний ревью Habr-книги](0004-review-remediations.md) | done |
 | 0005 | [Уточнение краевых случаев Habr-серий](0005-habr-review-followups.md) | done |
 | 0006 | [Устранение minor-замечаний ревью 0005](0006-minor-review-followups.md) | done |
+| 0007 | [Дочистка замечаний ревью 0004–0006](0007-final-review-followups.md) | todo |
