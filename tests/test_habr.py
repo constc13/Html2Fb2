@@ -32,6 +32,7 @@ PART3_URL = "https://habr.com/ru/company/macloud/blog/700003/"
 CANONICAL1_URL = "https://habr.com/ru/companies/macloud/articles/700001/"
 CANONICAL2_URL = "https://habr.com/ru/companies/macloud/articles/700002/"
 CANONICAL3_URL = "https://habr.com/ru/companies/macloud/articles/700003/"
+SINGLE_URL = "https://habr.com/ru/companies/macloud/articles/700099/"
 
 PART_FILES = {
     "700001": "habr_part1.html",
@@ -197,7 +198,7 @@ def test_habr_single_local_html_without_chapters_converts_as_before() -> None:
     title_date = root.find("./fb:description/fb:title-info/fb:date", namespaces=NS)
     assert title_date is not None and title_date.get("value") == "2021-06-05"
     assert root.findtext("./fb:description/fb:document-info/fb:src-url", namespaces=NS) == (
-        "https://habr.com/ru/companies/macloud/articles/700099/"
+        SINGLE_URL
     )
     body_text = normalize_text(
         "".join(root.xpath("./fb:body//text()", namespaces=NS))
@@ -232,6 +233,8 @@ def test_habr_book_conversion_order_metadata_nested_sections_and_xsd(
         "Карманная книга по TypeScript"
     )
     assert title_info.find("fb:date", namespaces=NS) is None
+    # Сборник не получает аннотацию из метаданных отдельной части.
+    assert title_info.find("fb:annotation", namespaces=NS) is None
     authors = title_info.findall("fb:author", namespaces=NS)
     assert [author.findtext("fb:nickname", namespaces=NS) for author in authors] == [
         "owlofmacloud",
@@ -463,6 +466,20 @@ def test_habr_book_dedupes_parts_and_ignores_foreign_links() -> None:
     assert "Часть 9. Внешняя" in body_text
     assert "Другое" in body_text
 
+    # Смешанный список всё равно распознаётся: ссылки на включённые главы
+    # локализованы, посторонние пункты сохранены внешними ссылками.
+    internal_hrefs = [
+        link.get(f"{{{XLINK_NS}}}href")
+        for link in sections[0].xpath(".//fb:a", namespaces=NS)
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ]
+    assert internal_hrefs == ["#part-1", "#part-2", "#part-3", "#part-2"]
+    all_hrefs = root.xpath("//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert "https://habr.com/ru/companies/other/articles/999999/" in all_hrefs
+    assert "https://example.org/part-9" in all_hrefs
+    assert "https://habr.com/ru/companies/macloud/articles/888888/" in all_hrefs
+    assert all("70000" not in href for href in all_hrefs)
+
 
 def test_habr_book_adds_source_when_missing_from_navigation_list() -> None:
     part2_html = load_fixture("habr_part2.html")
@@ -524,15 +541,20 @@ def test_habr_book_rejects_conflicting_part_links() -> None:
         extract_article(other_part_html, PART1_URL)
 
 
-def test_habr_local_html_without_canonical_infers_blog_and_canonical_url(
+def test_habr_local_html_without_canonical_infers_blog_and_keeps_local_src_url(
     tmp_path: Path,
 ) -> None:
     html = load_fixture("habr_part1.html").replace(
         '  <link rel="canonical" href="https://habr.com/ru/companies/macloud/articles/700001/">\n',
         "",
         1,
+    ).replace(
+        '  <meta property="og:url" content="https://habr.com/ru/companies/macloud/articles/700001/">\n',
+        "",
+        1,
     )
     assert "rel=\"canonical\"" not in html
+    assert "og:url" not in html
     local_html = tmp_path / "part1.html"
     local_html.write_text(html, encoding="utf-8")
     records: list[str] = []
@@ -541,9 +563,17 @@ def test_habr_local_html_without_canonical_infers_blog_and_canonical_url(
     validate_against_xsd(xml)
     root = parse_fb2(xml)
     assert [section_title(section) for section in top_sections(root)] == PART_TITLES
+    # Навигационные ссылки используются только для сопоставления глав:
+    # src-url локальной страницы остаётся локальным источником.
     assert root.findtext(
         "./fb:description/fb:document-info/fb:src-url", namespaces=NS
-    ) == CANONICAL1_URL
+    ) == local_html.resolve().as_uri()
+    internal_hrefs = [
+        link.get(f"{{{XLINK_NS}}}href")
+        for link in root.iter(f"{{{FB2_NS}}}a")
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ]
+    assert "#part-2" in internal_hrefs and "#part-3" in internal_hrefs
 
 
 @pytest.mark.parametrize(
@@ -590,3 +620,336 @@ def test_habr_book_chapter_fetch_error_is_atomic(tmp_path: Path) -> None:
             save_fb2(PART1_URL, output=output, client=client)
     assert output.read_text(encoding="utf-8") == "old content"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["existing.fb2"]
+
+
+def test_habr_nav_item_two_links_only_chapter_link_localized() -> None:
+    # Пункт навигации с двумя ссылками похожим текстом: внутреннюю замену
+    # получает только ссылка на реально включённую главу, вторая остаётся
+    # внешней и не превращается в висячий якорь.
+    part1_html = load_fixture("habr_part1.html").replace(
+        '<li><a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a></li>",
+        '<li><a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a> "
+        '(<a href="https://example.org/part-3">Часть 3. Зеркало</a>)</li>',
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter1 = top_sections(root)[0]
+
+    internal_hrefs = [
+        link.get(f"{{{XLINK_NS}}}href")
+        for link in chapter1.xpath(".//fb:a", namespaces=NS)
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ]
+    assert internal_hrefs == ["#part-1", "#part-2", "#part-3"]
+    assert "https://example.org/part-3" in chapter1.xpath(
+        ".//fb:a/@xlink:href", namespaces=NS
+    )
+    body_text = normalize_text(
+        "".join(root.xpath("./fb:body//text()", namespaces=NS))
+    )
+    assert "Часть 3. Зеркало" in body_text
+    assert not any("example.org" in url for url in records)
+
+
+def test_habr_stray_part_link_keeps_single_article_mode(tmp_path: Path) -> None:
+    # Случайная ссылка "Часть N" на тот же блог не переводит статью в режим
+    # книги и не ломает обычную конвертацию.
+    html = load_fixture("habr_single.html").replace(
+        '<p>Текст одиночной статьи с <a href="https://example.org/single">ссылкой</a>.</p>',
+        "<p>Текст одиночной статьи, см. также "
+        '<a href="https://habr.com/ru/companies/macloud/articles/700050/">'
+        "Часть 2. Случайная</a>.</p>",
+        1,
+    )
+    article = extract_article(html, SINGLE_URL)
+    assert article.chapters == []
+
+    records: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        records.append(str(request.url))
+        return httpx.Response(500, text="unexpected fetch", request=request)
+
+    local_html = tmp_path / "single.html"
+    local_html.write_text(html, encoding="utf-8")
+    with make_client(handler) as client:
+        xml = html_to_fb2(local_html, client=client)
+    assert records == []
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert root.findtext(
+        "./fb:description/fb:title-info/fb:book-title", namespaces=NS
+    ) == "Одиночная статья про TypeScript"
+    hrefs = root.xpath("//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert "https://habr.com/ru/companies/macloud/articles/700050/" in hrefs
+    assert not any(href.startswith("#part-") for href in hrefs)
+
+
+def test_habr_single_article_gets_annotation() -> None:
+    # Одиночная Habr-статья снова получает аннотацию из og:description.
+    article = extract_article(load_fixture("habr_single.html"), SINGLE_URL)
+    assert article.annotation == "Краткое описание одиночной статьи."
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert root.findtext(
+        "./fb:description/fb:title-info/fb:annotation/fb:p", namespaces=NS
+    ) == "Краткое описание одиночной статьи."
+
+
+def test_habr_caption_with_single_chapter_link_is_still_removed() -> None:
+    # Список под подписью "Другие части:" распознаётся даже с одной ссылкой
+    # на главу и удаляется из последующих частей вместе с подписью.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700001/">Часть 1. Основы</a></li>\n'
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "",
+        1,
+    )
+    assert "blog/700001/" not in part3_html
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3 = top_sections(root)[2]
+    chapter3_text = normalize_text("".join(chapter3.itertext()))
+    assert "Другие части" not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_internal_body_h1_becomes_nested_section() -> None:
+    # Заголовок h1 внутри article-formatted-body не подменяет заголовок
+    # статьи, а сохраняется как вложенная секция.
+    html = load_fixture("habr_single.html").replace(
+        "<h2>Первый раздел</h2>",
+        "<h1>Внутренний заголовок тела</h1>",
+        1,
+    )
+    article = extract_article(html, SINGLE_URL)
+    assert article.title == "Одиночная статья про TypeScript"
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    section_titles = [
+        normalize_text("".join(section.xpath("./fb:title//text()", namespaces=NS)))
+        for section in top_sections(root)
+    ]
+    assert "Внутренний заголовок тела" in section_titles
+
+
+def test_habr_subtitle_caption_participates_in_series_detection() -> None:
+    # Подпись "Другие части", оформленная как h3, учитывается при
+    # определении серии так же, как обычный параграф.
+    html = load_fixture("habr_single.html").replace(
+        '<p>Текст одиночной статьи с <a href="https://example.org/single">ссылкой</a>.</p>',
+        "<h3>Другие части:</h3>"
+        "<ul><li>"
+        '<a href="https://habr.com/ru/companies/macloud/articles/700050/">'
+        "Часть 2. Случайная</a></li></ul>"
+        '<p>Текст одиночной статьи с <a href="https://example.org/single">ссылкой</a>.</p>',
+        1,
+    )
+    article = extract_article(html, SINGLE_URL)
+    assert [(chapter.part, chapter.article_id) for chapter in article.chapters] == [
+        (2, "700050")
+    ]
+
+    # Посторонний заголовок подписью не считается.
+    stray = html.replace("<h3>Другие части:</h3>", "<h3>Другие статьи:</h3>", 1)
+    assert extract_article(stray, SINGLE_URL).chapters == []
+
+
+def test_habr_repeated_nav_list_keeps_foreign_and_mixed_items() -> None:
+    part2_html = load_fixture("habr_part2.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Смешанный пункт: "
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n"
+        '            <li><a href="https://example.org/other">'
+        "Посторонняя ссылка</a></li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700002": part2_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter2 = top_sections(root)[1]
+    chapter2_text = normalize_text("".join(chapter2.itertext()))
+    # Список и подпись сохранены, потому что в них осталось содержимое.
+    assert "Другие части" in chapter2_text
+    assert "Смешанный пункт:" in chapter2_text
+    assert "Посторонняя ссылка" in chapter2_text
+    assert "Часть 1. Основы" not in chapter2_text
+    assert "Часть 3. Сужение типов" not in chapter2_text
+    hrefs = chapter2.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert "https://example.org/other" in hrefs
+    assert not any("70000" in href for href in hrefs)
+    assert not any(href.startswith("#part-") for href in hrefs)
+
+
+def test_habr_conflicting_links_to_one_part_still_raise() -> None:
+    # Конфликт обнаруживается до решения "это серия": даже единственный
+    # номер части с двумя разными статьями даёт ошибку.
+    html = load_fixture("habr_single.html").replace(
+        '<p>Текст одиночной статьи с <a href="https://example.org/single">ссылкой</a>.</p>',
+        '<p>См. <a href="https://habr.com/ru/companies/macloud/articles/700050/">'
+        "Часть 2. Первая</a> и "
+        '<a href="https://habr.com/ru/companies/macloud/articles/700051/">'
+        "Часть 2. Вторая</a>.</p>",
+        1,
+    )
+    with pytest.raises(ExtractionError, match="Конфликт списка частей"):
+        extract_article(html, SINGLE_URL)
+
+
+def test_habr_local_source_without_self_link_infers_internal_anchor(
+    tmp_path: Path,
+) -> None:
+    html = (
+        load_fixture("habr_part2.html")
+        .replace(
+            '  <link rel="canonical" href="https://habr.com/ru/companies/macloud/articles/700002/">\n',
+            "",
+            1,
+        )
+        .replace(
+            '  <meta property="og:url" content="https://habr.com/ru/companies/macloud/articles/700002/">\n',
+            "",
+            1,
+        )
+        .replace(
+            '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+            "",
+            1,
+        )
+    )
+    assert 'rel="canonical"' not in html
+    assert "og:url" not in html
+    assert 'blog/700002/">Часть 2.' not in html
+    local_html = tmp_path / "part2.html"
+    local_html.write_text(html, encoding="utf-8")
+    records: list[str] = []
+    with make_client(make_habr_handler(records)) as client:
+        xml = html_to_fb2(local_html, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert [section_title(section) for section in top_sections(root)] == PART_TITLES
+    # src-url остаётся локальным: найденный id используется только для якорей.
+    assert root.findtext(
+        "./fb:description/fb:document-info/fb:src-url", namespaces=NS
+    ) == local_html.resolve().as_uri()
+    assert not any("700002" in url for url in records)
+    internal_hrefs = [
+        link.get(f"{{{XLINK_NS}}}href")
+        for link in root.iter(f"{{{FB2_NS}}}a")
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ]
+    # Оглавление части 1 ссылается на исходную часть 2: ссылка внутренняя,
+    # хотя у локального источника нет собственного URL в навигации.
+    assert "#part-2" in internal_hrefs
+
+    # Неоднозначные совпадения не угадываются: части 1 и 3 указывают для
+    # части 2 разные статьи, поэтому внутренний якорь не создаётся.
+    part1_alt = load_fixture("habr_part1.html").replace(
+        "https://habr.com/ru/company/macloud/blog/700002/",
+        "https://habr.com/ru/company/macloud/blog/700050/",
+        1,
+    )
+    part3_alt = load_fixture("habr_part3.html").replace(
+        "https://habr.com/ru/company/macloud/blog/700002/",
+        "https://habr.com/ru/company/macloud/blog/700051/",
+        1,
+    )
+    with make_client(
+        make_habr_handler([], overrides={"700001": part1_alt, "700003": part3_alt})
+    ) as client:
+        ambiguous_xml = html_to_fb2(local_html, client=client)
+    ambiguous_root = parse_fb2(ambiguous_xml)
+    ambiguous_hrefs = [
+        link.get(f"{{{XLINK_NS}}}href")
+        for link in ambiguous_root.iter(f"{{{FB2_NS}}}a")
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ]
+    assert "#part-2" not in ambiguous_hrefs
+
+
+def test_habr_repeated_nav_list_tidies_orphan_punctuation() -> None:
+    # После удаления ссылки из смешанного пункта не остаётся «Хвост .» или
+    # пустых скобок; содержащийся текст сохраняется.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Хвост "
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>.</li>\n"
+        "            <li>("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>)</li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "Хвост." in chapter3_text
+    assert "Хвост ." not in chapter3_text
+    assert "()" not in chapter3_text
+
+
+def test_habr_repeated_nav_list_cleans_nested_lists() -> None:
+    # Ссылки на главы удаляются и из вложенных списков; внешние ссылки и
+    # текст сохраняются.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Родительский пункт"
+        "<ul>"
+        '<li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>"
+        '<li><a href="https://example.org/nested">Вложенный внешний</a></li>'
+        "</ul></li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3 = top_sections(root)[2]
+    chapter3_text = normalize_text("".join(chapter3.itertext()))
+    assert "Родительский пункт" in chapter3_text
+    assert "Вложенный внешний" in chapter3_text
+    chapter3_hrefs = chapter3.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert "https://example.org/nested" in chapter3_hrefs
+    assert not any("700002" in href for href in chapter3_hrefs)
+
+
+def test_habr_caption_inside_list_item_does_not_start_series() -> None:
+    # Подпись внутри пункта списка не становится верхнеуровневым блоком,
+    # поэтому не включает режим книги.
+    html = load_fixture("habr_single.html").replace(
+        '<p>Текст одиночной статьи с <a href="https://example.org/single">ссылкой</a>.</p>',
+        "<ul><li><p>Другие части:</p>"
+        '<a href="https://habr.com/ru/companies/macloud/articles/700050/">'
+        "Часть 2. Случайная</a></li></ul>",
+        1,
+    )
+    assert extract_article(html, SINGLE_URL).chapters == []

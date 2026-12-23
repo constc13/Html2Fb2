@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -152,7 +153,7 @@ def read_url_file(path: str | Path) -> str:
         raise SourceError(f"В файле {file_path} нет секции [InternetShortcut]")
     if not url_value:
         raise SourceError(f"В файле {file_path} не указан URL в секции [InternetShortcut]")
-    if _split_http_url(url_value) is None:
+    if not is_http_url(url_value):
         scheme = ""
         try:
             scheme = urlsplit(url_value).scheme.lower()
@@ -173,7 +174,7 @@ def fetch_html(
     client: httpx.Client | None = None,
 ) -> str:
     """Download an HTML page with timeout and HTTP status checks."""
-    if _split_http_url(url) is None:
+    if not is_http_url(url):
         raise SourceError(
             f"Поддерживаются только корректные HTTP(S)-URL с валидным хостом и портом: {url}"
         )
@@ -1113,6 +1114,10 @@ _HABR_PART_LABEL_RE = re.compile(
 _HABR_PART_TITLE_RE = re.compile(
     r"(?<!\w)Часть\s+(\d+)\s*\.\s*(.+?)\s*$", re.IGNORECASE
 )
+_HABR_OTHER_PARTS_CAPTION_RE = re.compile(
+    r"(?:другие|остальные)\s+части(?:\s+(?:серии|книги))?\s*[:.]?\s*",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1176,9 +1181,43 @@ def _book_title_from_chapter_title(title: str) -> str:
     return normalized
 
 
+_OTHER_PARTS_CAPTION_TAGS = ("p", "h3", "h4", "h5", "h6")
+
+
+def _is_other_parts_caption_text(text: str) -> bool:
+    return _HABR_OTHER_PARTS_CAPTION_RE.fullmatch(_normalize_space(text)) is not None
+
+
+_NESTED_CAPTION_CONTAINERS = ("li", "ul", "ol", "table", "pre")
+
+
+def _body_has_other_parts_caption(body: Tag) -> bool:
+    """Return True if the body has a top-level "Другие части" caption.
+
+    The same forms are recognized as in the converted blocks: paragraphs
+    (including fully bold ones) and h3-h6 subtitles. Captions nested in
+    list items, tables or code never become top-level blocks, so they do
+    not count.
+    """
+    for element in body.find_all(_OTHER_PARTS_CAPTION_TAGS):
+        if element.find_parent(_NESTED_CAPTION_CONTAINERS) is not None:
+            continue
+        if _is_other_parts_caption_text(_element_text(element)):
+            return True
+    return False
+
+
 def _extract_habr_chapter_links(
     body: Tag, base_url: str
 ) -> list[ChapterLink]:
+    """Return chapter links when the body shows evidence of a real series.
+
+    Conflicting links are always an error, even for a single part number:
+    one part must not point to different articles and one article must not
+    be listed as different parts. A single consistent stray "Часть N" link
+    to the same blog is not enough to enter book mode: the page must either
+    carry a "Другие части" caption or link to at least two distinct parts.
+    """
     source_ref = _parse_habr_article_url(base_url)
     candidates: list[ChapterLink] = []
     for anchor in body.find_all("a", href=True):
@@ -1256,6 +1295,12 @@ def _extract_habr_chapter_links(
             continue
         by_part[link.part] = link
         by_article[article_key] = link
+
+    distinct_parts = set(by_part)
+    if len(distinct_parts) < 2 and not (
+        distinct_parts and _body_has_other_parts_caption(body)
+    ):
+        return []
     return [by_part[part] for part in sorted(by_part)]
 
 
@@ -1265,8 +1310,6 @@ def _extract_habr_article(
     base_url = _canonical_url(soup, source_url)
     h1 = None
     for candidate in soup.find_all("h1"):
-        if candidate is body:
-            continue
         if candidate.find_parent(class_="article-formatted-body") is not None:
             continue
         h1 = candidate
@@ -1319,7 +1362,7 @@ def _extract_habr_article(
         lang=_detect_language(soup),
         genre=DEFAULT_GENRE,
         source_url=base_url,
-        annotation=None,
+        annotation=_find_annotation_generic(soup),
         blocks=blocks,
         chapters=chapters,
     )
@@ -1329,100 +1372,231 @@ def _chapter_anchor(part: int) -> str:
     return f"part-{part}"
 
 
-def _localize_nav_inlines(nodes: list[Inline]) -> list[Inline]:
+def _iter_inline_links(nodes: list[Inline]) -> Iterator[Link]:
+    for node in nodes:
+        if isinstance(node, _INLINE_WRAPPERS):
+            if isinstance(node, Link):
+                yield node
+            yield from _iter_inline_links(node.children)
+
+
+def _link_chapter_part(
+    link: Link, chapter_keys: dict[int, tuple[str, str]]
+) -> int | None:
+    """Return the included chapter number this link addresses, if any.
+
+    The link text must read "Часть N" and the href must point to the exact
+    Habr article registered as chapter N. Other links (mirrors, foreign
+    blogs, external sites) are never localized, so no dangling anchors.
+    """
+    label = _parse_part_label(_inline_plain_text(link.children))
+    if label is None:
+        return None
+    part = label[0]
+    key = chapter_keys.get(part)
+    if key is None:
+        return None
+    ref = _parse_habr_article_url(link.href)
+    if ref is None:
+        return None
+    if (ref.blog.casefold(), ref.article_id) != key:
+        return None
+    return part
+
+
+def _localize_nav_inlines(
+    nodes: list[Inline], chapter_keys: dict[int, tuple[str, str]]
+) -> list[Inline]:
     localized: list[Inline] = []
     for node in nodes:
         if isinstance(node, Link):
-            label = _parse_part_label(_inline_plain_text(node.children))
-            if label is not None:
-                node = replace(node, href=f"#{_chapter_anchor(label[0])}")
-                localized.append(node)
+            part = _link_chapter_part(node, chapter_keys)
+            if part is not None:
+                localized.append(replace(node, href=f"#{_chapter_anchor(part)}"))
                 continue
         if isinstance(node, _INLINE_WRAPPERS):
             localized.append(
-                replace(node, children=_localize_nav_inlines(node.children))
+                replace(
+                    node,
+                    children=_localize_nav_inlines(node.children, chapter_keys),
+                )
             )
         else:
             localized.append(node)
     return localized
 
 
-def _localize_navigation_list(block: ListBlock) -> ListBlock:
+def _localize_navigation_list(
+    block: ListBlock, chapter_keys: dict[int, tuple[str, str]]
+) -> ListBlock:
     return replace(
         block,
         items=[
-            replace(item, inlines=_localize_nav_inlines(item.inlines))
+            replace(
+                item,
+                inlines=_localize_nav_inlines(item.inlines, chapter_keys),
+            )
             for item in block.items
         ],
     )
 
 
-def _first_link(nodes: list[Inline]) -> Link | None:
+def _remove_chapter_links(
+    nodes: list[Inline], chapter_keys: dict[int, tuple[str, str]]
+) -> list[Inline]:
+    kept: list[Inline] = []
     for node in nodes:
-        if isinstance(node, Link):
-            return node
+        if (
+            isinstance(node, Link)
+            and _link_chapter_part(node, chapter_keys) is not None
+        ):
+            continue
         if isinstance(node, _INLINE_WRAPPERS):
-            found = _first_link(node.children)
-            if found is not None:
-                return found
-    return None
+            node = replace(
+                node,
+                children=_remove_chapter_links(node.children, chapter_keys),
+            )
+        kept.append(node)
+    return kept
+
+
+def _has_inline_content(nodes: list[Inline]) -> bool:
+    for node in nodes:
+        if isinstance(node, Text):
+            if re.search(r"\w", node.text):
+                return True
+        elif isinstance(node, Link):
+            return True
+        elif isinstance(node, _INLINE_WRAPPERS) and _has_inline_content(node.children):
+            return True
+    return False
+
+
+def _cleanup_orphan_punctuation(nodes: list[Inline]) -> list[Inline]:
+    """Drop punctuation left dangling after chapter links were removed."""
+    cleaned: list[Inline] = []
+    for node in nodes:
+        if isinstance(node, Text):
+            text = re.sub(r"\s+([.,;:!?…»)\]}])", r"\1", node.text)
+            text = re.sub(r"[(\[{«]\s*[)\]}»]", "", text)
+            if text:
+                cleaned.append(Text(text))
+            continue
+        if isinstance(node, _INLINE_WRAPPERS):
+            node = replace(
+                node, children=_cleanup_orphan_punctuation(node.children)
+            )
+        cleaned.append(node)
+    return cleaned
+
+
+def _strip_navigation_list(
+    block: ListBlock, chapter_keys: dict[int, tuple[str, str]]
+) -> ListBlock | None:
+    """Drop chapter links from a repeated navigation list.
+
+    Foreign items, the non-link content of mixed items and nested lists are
+    processed recursively. Returns None when nothing is left in the list.
+    """
+    items: list[ListItem] = []
+    for item in block.items:
+        inlines = _normalize_inlines(
+            _remove_chapter_links(item.inlines, chapter_keys)
+        )
+        inlines = _normalize_inlines(_cleanup_orphan_punctuation(inlines))
+        children: list[ListBlock] = []
+        for child in item.children:
+            stripped_child = _strip_navigation_list(child, chapter_keys)
+            if stripped_child is not None:
+                children.append(stripped_child)
+        if _has_inline_content(inlines) or children:
+            items.append(replace(item, inlines=inlines, children=children))
+    return replace(block, items=items) if items else None
 
 
 def _is_parts_navigation_list(
-    block: Block, *, blog: str | None, part_numbers: set[int]
+    block: Block,
+    chapter_keys: dict[int, tuple[str, str]],
+    *,
+    captioned: bool = False,
 ) -> bool:
+    """Return True if the list is a "parts" navigation list.
+
+    Not every item has to be a chapter link: the list is recognized when a
+    sufficient sign of the series is present — two or more items pointing to
+    included chapters without being outnumbered by the rest, or a single
+    chapter item directly below the "Другие части" caption.
+    """
     if not isinstance(block, ListBlock) or not block.items:
         return False
+    chapter_items = 0
     for item in block.items:
-        link = _first_link(item.inlines)
-        if link is None:
-            return False
-        label = _parse_part_label(_inline_plain_text(link.children))
-        if label is None or label[0] not in part_numbers:
-            return False
-        ref = _parse_habr_article_url(link.href)
-        if ref is None:
-            return False
-        if blog is not None and ref.blog.casefold() != blog.casefold():
-            return False
-    return True
+        if any(
+            _link_chapter_part(link, chapter_keys) is not None
+            for link in _iter_inline_links(item.inlines)
+        ):
+            chapter_items += 1
+    if chapter_items == 0:
+        return False
+    if captioned:
+        return True
+    return chapter_items >= 2 and chapter_items * 2 >= len(block.items)
 
 
 def _is_other_parts_caption(block: Block) -> bool:
-    if not isinstance(block, Paragraph):
+    if not isinstance(block, (Paragraph, Subtitle)):
         return False
-    text = _inline_plain_text(block.inlines)
-    return re.fullmatch(r"Другие части\s*:?", text, re.IGNORECASE) is not None
+    return _is_other_parts_caption_text(_inline_plain_text(block.inlines))
 
 
 def _clean_chapter_blocks(
     blocks: list[Block],
     *,
     part: int,
-    blog: str | None,
-    part_numbers: set[int],
+    chapter_keys: dict[int, tuple[str, str]],
 ) -> list[Block]:
-    if part == 1:
-        cleaned: list[Block] = []
-        nav_seen = False
-        for block in blocks:
-            if _is_parts_navigation_list(
-                block, blog=blog, part_numbers=part_numbers
+    caption_flags = [_is_other_parts_caption(block) for block in blocks]
+    nav_flags = [
+        _is_parts_navigation_list(
+            block,
+            chapter_keys,
+            captioned=index > 0 and caption_flags[index - 1],
+        )
+        for index, block in enumerate(blocks)
+    ]
+    # In parts 2+ the repeated navigation list loses only its chapter links;
+    # it survives when any other item content remains.
+    stripped_nav: dict[int, ListBlock | None] = {}
+    if part != 1:
+        for index, block in enumerate(blocks):
+            if nav_flags[index] and isinstance(block, ListBlock):
+                stripped_nav[index] = _strip_navigation_list(block, chapter_keys)
+    cleaned: list[Block] = []
+    nav_seen = False
+    for index, block in enumerate(blocks):
+        if part != 1:
+            # Drop only the emptied navigation list and its caption; keep
+            # everything else intact.
+            if nav_flags[index]:
+                replacement = stripped_nav.get(index)
+                if replacement is not None:
+                    cleaned.append(replacement)
+                continue
+            if (
+                caption_flags[index]
+                and index + 1 < len(blocks)
+                and nav_flags[index + 1]
+                and stripped_nav.get(index + 1) is None
             ):
-                if nav_seen:
-                    continue
-                nav_seen = True
-                if isinstance(block, ListBlock):
-                    block = _localize_navigation_list(block)
+                continue
             cleaned.append(block)
-        return cleaned
-
-    cleaned = []
-    for block in blocks:
-        if _is_other_parts_caption(block):
             continue
-        if _is_parts_navigation_list(block, blog=blog, part_numbers=part_numbers):
-            continue
+        if nav_flags[index]:
+            if nav_seen:
+                continue
+            nav_seen = True
+            if isinstance(block, ListBlock):
+                block = _localize_navigation_list(block, chapter_keys)
         cleaned.append(block)
     return cleaned
 
@@ -1470,6 +1644,7 @@ def _build_book(
             source_article, source_link.part, source_link.title, source_article.source_url
         )
         source_part = source_link.part
+        source_title = source_link.title
     else:
         parsed = _parse_part_title(source_article.title)
         if parsed is None:
@@ -1485,18 +1660,17 @@ def _build_book(
             if source_ref is None and _same_heading_text(
                 existing_part.title, source_title
             ):
+                # The matching navigation entry may be used to identify the
+                # chapter, but the local source page keeps its own src-url.
                 source_link = existing_part
                 source_ref = _parse_habr_article_url(source_link.url)
-                if source_ref is not None:
-                    source_article = replace(
-                        source_article, source_url=source_ref.canonical_url
-                    )
                 _check_chapter_matches(
                     source_article,
                     source_link.part,
                     source_link.title,
                     source_article.source_url,
                 )
+                source_title = source_link.title
             else:
                 raise ExtractionError(
                     f"Конфликт списка частей: исходная статья является частью "
@@ -1540,23 +1714,49 @@ def _build_book(
     expected_parts = list(range(1, max_part + 1))
     if parts != expected_parts:
         missing = [part for part in expected_parts if part not in articles_by_part]
+        missing_text = ", ".join(str(part) for part in missing)
+        if len(missing) == 1:
+            raise ExtractionError(
+                f"Список частей неполный или с пропусками: отсутствует часть "
+                f"{missing_text}"
+            )
         raise ExtractionError(
-            "Список частей неполный или с пропусками: отсутствуют части "
-            + ", ".join(str(part) for part in missing)
+            f"Список частей неполный или с пропусками: отсутствуют части "
+            f"{missing_text}"
         )
 
-    blog = source_ref.blog if source_ref is not None else (
-        refs[0].blog if refs else None
-    )
-    part_numbers = set(parts)
+    # part -> (blog, article_id) of the chapter that is actually included.
+    # Navigation links are localized only when they address one of these
+    # exact articles; anything else stays an external link.
+    chapter_keys: dict[int, tuple[str, str]] = {}
+    for ref in refs:
+        chapter_keys[ref.part] = (ref.blog.casefold(), ref.article_id)
+    if source_link is not None and source_link.part not in chapter_keys:
+        chapter_keys[source_link.part] = (
+            source_link.blog.casefold(),
+            source_link.article_id,
+        )
+    source_key = chapter_keys.get(source_part)
+    if source_key is None or not source_key[0] or not source_key[1]:
+        # A local source without its own URL in the navigation has no article
+        # id. Infer it from an unambiguous part/title match in the loaded
+        # chapters, for internal anchors only: src-url stays the local one.
+        inferred: set[tuple[str, str]] = set()
+        for chapter in articles_by_part.values():
+            for link in chapter.chapters:
+                if link.part == source_part and _same_heading_text(
+                    link.title, source_title
+                ):
+                    inferred.add((link.blog.casefold(), link.article_id))
+        if len(inferred) == 1:
+            chapter_keys[source_part] = next(iter(inferred))
     chapters: list[Article] = []
     for part in parts:
         chapter = articles_by_part[part]
         cleaned_blocks = _clean_chapter_blocks(
             chapter.blocks,
             part=part,
-            blog=blog,
-            part_numbers=part_numbers,
+            chapter_keys=chapter_keys,
         )
         chapters.append(replace(chapter, blocks=cleaned_blocks))
 
@@ -1569,12 +1769,19 @@ def _build_book(
     if not authors:
         authors.append(NEUTRAL_AUTHOR)
 
+    # A remote source points to the first canonical page; a local file keeps
+    # its own src-url even when the book starts from another part.
+    source_url = (
+        first.source_url
+        if is_http_url(source_article.source_url)
+        else source_article.source_url
+    )
     return Book(
         title=_book_title_from_chapter_title(first.title),
         authors=authors,
         lang=first.lang or DEFAULT_LANG,
         genre=first.genre or DEFAULT_GENRE,
-        source_url=first.source_url,
+        source_url=source_url,
         chapters=chapters,
     )
 
@@ -2166,11 +2373,44 @@ def _indent_structural(element: etree._Element, level: int = 0) -> None:
         child.tail = "\n" + "  " * (level + 1 if index < len(children) - 1 else level)
 
 
-def _document_id(article: Article) -> str:
-    digest = hashlib.sha1(
-        f"{article.source_url}|{article.title}".encode("utf-8")
-    ).hexdigest()
+def _document_id(source_url: str, title: str) -> str:
+    digest = hashlib.sha1(f"{source_url}|{title}".encode("utf-8")).hexdigest()
     return f"html2fb2-{digest[:16]}"
+
+
+def _add_document_info(
+    description: etree._Element,
+    *,
+    source_url: str,
+    title: str,
+    document_date: date | None,
+) -> None:
+    document_info = etree.SubElement(description, _qn("document-info"))
+    doc_author = etree.SubElement(document_info, _qn("author"))
+    etree.SubElement(doc_author, _qn("nickname")).text = "html2fb2"
+    etree.SubElement(document_info, _qn("program-used")).text = f"html2fb2 {__version__}"
+    created_date = document_date or date.today()
+    doc_date = etree.SubElement(document_info, _qn("date"))
+    doc_date.set("value", created_date.isoformat())
+    doc_date.text = created_date.isoformat()
+    etree.SubElement(document_info, _qn("src-url")).text = source_url
+    etree.SubElement(document_info, _qn("id")).text = _document_id(source_url, title)
+    etree.SubElement(document_info, _qn("version")).text = "1.0"
+
+
+def _serialize_fb2(root: etree._Element) -> str:
+    _indent_structural(root, 0)
+    data = etree.tostring(
+        root, encoding="utf-8", xml_declaration=True, pretty_print=False
+    )
+    data = data.replace(
+        b"<?xml version='1.0' encoding='utf-8'?>",
+        b'<?xml version="1.0" encoding="utf-8"?>',
+        1,
+    )
+    if not data.endswith(b"\n"):
+        data += b"\n"
+    return data.decode("utf-8")
 
 
 def render_fb2(article: Article, *, document_date: date | None = None) -> str:
@@ -2197,17 +2437,12 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
         title_date.text = article.published_text or _russian_date_text(article.published)
     etree.SubElement(title_info, _qn("lang")).text = article.lang or DEFAULT_LANG
 
-    document_info = etree.SubElement(description, _qn("document-info"))
-    doc_author = etree.SubElement(document_info, _qn("author"))
-    etree.SubElement(doc_author, _qn("nickname")).text = "html2fb2"
-    etree.SubElement(document_info, _qn("program-used")).text = f"html2fb2 {__version__}"
-    created_date = document_date or date.today()
-    doc_date = etree.SubElement(document_info, _qn("date"))
-    doc_date.set("value", created_date.isoformat())
-    doc_date.text = created_date.isoformat()
-    etree.SubElement(document_info, _qn("src-url")).text = article.source_url
-    etree.SubElement(document_info, _qn("id")).text = _document_id(article)
-    etree.SubElement(document_info, _qn("version")).text = "1.0"
+    _add_document_info(
+        description,
+        source_url=article.source_url,
+        title=article.title,
+        document_date=document_date,
+    )
 
     body = etree.SubElement(root, _qn("body"))
     body_title = etree.SubElement(body, _qn("title"))
@@ -2220,16 +2455,7 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
         for block in blocks:
             _render_block(section, block)
 
-    _indent_structural(root, 0)
-    data = etree.tostring(root, encoding="utf-8", xml_declaration=True, pretty_print=False)
-    data = data.replace(
-        b"<?xml version='1.0' encoding='utf-8'?>",
-        b'<?xml version="1.0" encoding="utf-8"?>',
-        1,
-    )
-    if not data.endswith(b"\n"):
-        data += b"\n"
-    return data.decode("utf-8")
+    return _serialize_fb2(root)
 
 
 def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
@@ -2253,20 +2479,12 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
     etree.SubElement(title_info, _qn("book-title")).text = book.title
     etree.SubElement(title_info, _qn("lang")).text = book.lang or DEFAULT_LANG
 
-    document_info = etree.SubElement(description, _qn("document-info"))
-    doc_author = etree.SubElement(document_info, _qn("author"))
-    etree.SubElement(doc_author, _qn("nickname")).text = "html2fb2"
-    etree.SubElement(document_info, _qn("program-used")).text = f"html2fb2 {__version__}"
-    created_date = document_date or date.today()
-    doc_date = etree.SubElement(document_info, _qn("date"))
-    doc_date.set("value", created_date.isoformat())
-    doc_date.text = created_date.isoformat()
-    etree.SubElement(document_info, _qn("src-url")).text = book.source_url
-    digest = hashlib.sha1(
-        f"{book.source_url}|{book.title}".encode("utf-8")
-    ).hexdigest()
-    etree.SubElement(document_info, _qn("id")).text = f"html2fb2-{digest[:16]}"
-    etree.SubElement(document_info, _qn("version")).text = "1.0"
+    _add_document_info(
+        description,
+        source_url=book.source_url,
+        title=book.title,
+        document_date=document_date,
+    )
 
     body = etree.SubElement(root, _qn("body"))
     body_title = etree.SubElement(body, _qn("title"))
@@ -2305,16 +2523,7 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
             if not blocks:
                 etree.SubElement(nested_section, _qn("p"))
 
-    _indent_structural(root, 0)
-    data = etree.tostring(root, encoding="utf-8", xml_declaration=True, pretty_print=False)
-    data = data.replace(
-        b"<?xml version='1.0' encoding='utf-8'?>",
-        b'<?xml version="1.0" encoding="utf-8"?>',
-        1,
-    )
-    if not data.endswith(b"\n"):
-        data += b"\n"
-    return data.decode("utf-8")
+    return _serialize_fb2(root)
 
 
 # ---------------------------------------------------------------------------
@@ -2384,7 +2593,11 @@ def html_to_fb2(
     client: httpx.Client | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> str:
-    """Convert an article at *source* (.url path, URL, or local HTML) into FB2 XML."""
+    """Convert a page at *source* (.url path, URL, or local HTML) into FB2 XML.
+
+    A Habr page that links a confirmed multi-part series is assembled into a
+    single book; otherwise the page is rendered as one article.
+    """
     html, source_url = _load_source_html(str(source), timeout=timeout, client=client)
     article = extract_article(html, source_url)
     if article.chapters:
