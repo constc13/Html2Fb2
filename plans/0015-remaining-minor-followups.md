@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-23
-- **Статус:** in-progress
+- **Статус:** done
 - **Основание:** остаточные замечания sparring 0013–0014 и `HANDOFF.md`
 - **Целевая ветка:** `main`
 
@@ -107,3 +107,28 @@
 Полная Linux/macOS matrix для всего проекта, обход Habr-ссылок за пределами
 списка частей, изменение формата метаданных всей книги и переработка
 production HTML parser.
+
+## Результат
+
+- Habr: `_normalize_part_number_digits` + docstring у `_parse_part_label_raw`;
+  `_part_number_value` — строгий лимит до `int()`; `_ChapterIndex`
+  (dict/frozenset-копии, O(1)-membership); смежные маркеры схлопываются,
+  opener сохраняется только при net-closer ≥ 1 (тест `Вложенные`);
+  дата главы рендерится первым абзацем секции (`render_book_fb2`), дата книги
+  не подменяется; тест главы без заголовков; `insert_after_nav_list` — стек
+  `<ul>` с поддержкой кавычек; дубли лимита свёрнуты в `parametrize`.
+- ZIP: `_path_key` = NFC+casefold с документированным trade-off; предскан
+  `target_dir` в `try/except OSError`; эксклюзивная запись `xb` с переходом на
+  суффикс при `FileExistsError`/`IsADirectoryError`; partial-файл удаляется при
+  сбое (close и remove в независимых try); тесты каталога с точно целевым
+  именем, несуществующего каталога, NFC/NFD.
+- CI: job `posix` на `ubuntu-latest`; первый прогон зелёный (PR #8), после
+  чего `posix` добавлен в required checks `main` (вместе с `tests`).
+- `HANDOFF.md` синхронизирован с доставкой 0015.
+- Проверки: `uv run --no-sync pytest -q -p no:cacheprovider` → 174 passed,
+  1 skipped; `git diff --check` чист; PR #8 слит rebase-merge (`4b4ef2d`).
+- Sparring: 3 параллельных Coder'а × 3 итерации; финальные minors закрыты
+  правками оркестратора в том же коммите.
+- Остаточный follow-up (принят): гонка «каталог с целевым именем создан между
+  предсканом и `open` на Windows» даёт `PermissionError` (шумно, без потери
+  данных).
