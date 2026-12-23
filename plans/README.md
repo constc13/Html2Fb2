@@ -29,3 +29,4 @@
 | 0013 | [Закрытие остаточных follow-up](0013-residual-followups.md) | done |
 | 0014 | [Применение лимита Habr только к подтверждённым частям серии](0014-habr-part-limit-scope.md) | done |
 | 0015 | [Закрытие оставшихся minor follow-up](0015-remaining-minor-followups.md) | done |
+| 0016 | [Расширение источников: обход Habr, GitHub README и изображения](0016-source-expansion.md) | in-progress |
