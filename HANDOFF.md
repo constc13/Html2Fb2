@@ -2,7 +2,7 @@
 
 - **Дата:** 2026-12-23
 - **Ветка:** `main`
-- **Последний коммит:** доставка 0015 (этот коммит, см. `git log -1`)
+- **Последний коммит:** доставка 0016 (этот коммит, см. `git log -1`)
 - **Рабочее дерево:** чистое
 - **Пуш:** выполнен; `main` синхронизирован с `origin/main`
 
@@ -11,14 +11,16 @@
 Планы `0003` (книга TypeScript в FB2), `0004` (устранение замечаний
 Standards/Spec ревью), `0005` (краевые случаи Habr-серий), `0006` (minor
 замечания ревью 0005), `0007` (дочистка замечаний 0004–0006), `0008`
-(minor-замечания ревью 0007) и `0009` (оставшиеся minor ревью 0008)
+(минор-замечания ревью 0007) и `0009` (оставшиеся minor ревью 0008)
 реализованы, проверены и отмечены `done`. Планы `0010` (адаптация
 `mr`/`mr-full` под GitHub), `0011` (замечания аудита репозитория), `0012`
 (CI в GitHub Actions), `0013` (остаточные follow-up: лимит Habr, ZIP
 case-collisions, тесты атомарности, SHA-пины CI), `0014` (лимит номера части
-только для подтверждённых ссылок серии) и `0015` (даты глав в FB2, баланс
+только для подтверждённых ссылок серии), `0015` (даты глав в FB2, баланс
 скобок и смежные ссылки в очистке навигации, ZIP `xb`+NFC, POSIX job в CI)
-реализованы и проверены; 0010–0014 отмечены `done`.
+и `0016` (обход источников: `--crawl` Habr-иерархии и GitHub README-адаптер
+с единым FB2-сборником, opt-in `--images` с бюджетом) реализованы и
+проверены; 0010–0015 отмечены `done`.
 
 Итоговое поведение сборщика Habr-серий (`src/html2fb2/convert.py`):
 
@@ -48,23 +50,55 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
 
 `save_fb2` остаётся атомарным при ошибке загрузки части и при пропуске серии.
 
+Поведение расширения источников (план 0016):
+
+- **GitHub-адаптер.** Корень `github.com/<owner>/<repo>` (без флага) конвертируется
+  через README-адаптер: поиск README корня (main→master), свой markdown-конвертер
+  без зависимостей (заголовки, вложенные списки, GFM-таблицы, fenced code,
+  mermaid остаётся кодом), относительные пути заключены в репозиторий/ветку.
+- **`--crawl`.** Единый FB2-сборник BFS от стартового URL: Habr — иерархия блога,
+  GitHub — достижимые `.md` того же репозитория; глубина 2, ≤30 документов
+  (seed считается), ≤5 MiB/страница и ≤50 MiB HTML/Markdown, пауза 1 с/домен,
+  кросс-хост redirect отсекается (контент не включается), недоступная страница
+  остаётся разделом-заметкой с предупреждением, лимиты дают `CrawlLimitError`
+  без частичного вывода, предупреждения не теряются при ошибке; `--crawl` на
+  неприменимом источнике — предупреждение в stderr, одиночная статья.
+- **`--images`.** Opt-in встраивание JPEG/PNG/GIF: сигнатура первична над
+  generic/missing MIME, конкретный несовпадающий MIME отвергается; встроенные
+  CDN Habr (`habrastorage.org`, `*.habrastorage.org`, `i.habr.com`) и
+  `--image-host` (exact) для прочих; бюджет 50 файлов / 3 MiB / 30 MiB на
+  сборник с доменной паузой; пропуск файла даёт alt/caption + warning;
+  `<binary>`+`<image>` резолвятся, XSD проходит.
+- **Совместимость.** Запуск без новых флагов байт-идентичен базе на существующих
+  fixtures (проверено хешами); Habr-книга без `--crawl` не изменена.
+
 ## Ключевые файлы
 
-- `src/html2fb2/convert.py` — Habr-извлечение, сборка книги, внутренние ссылки.
+- `src/html2fb2/convert.py` — Habr-извлечение, сборка книги, внутренние ссылки,
+  адаптеры источников (GitHub README), обход (`_CrawlSession`), markdown-конвертер,
+  изображения/`<binary>`.
+- `src/html2fb2/cli.py` — флаги `--crawl`, `--images`, `--image-host`.
 - `tests/test_habr.py` — 47 тестов по Habr-сценарию (офлайн, `MockTransport`).
+- `tests/test_github_adapter.py`, `test_habr_crawl.py`, `test_images.py`,
+  `test_cli_expansion.py` — 40 тестов расширения источников (офлайн).
 - `tests/fixtures/habr_part1.html`, `habr_part2.html`, `habr_part3.html`,
   `habr_single.html` — локальные fixtures.
-- `plans/0004-review-remediations.md` … `plans/0015-remaining-minor-followups.md` —
-  планы 0004–0015 (0004–0014 со статусом `done` и разделами «Результат»;
-  0015 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
+- `plans/0004-review-remediations.md` … `plans/0016-source-expansion.md` —
+  планы 0004–0016 (0004–0015 со статусом `done` и разделами «Результат»;
+  0016 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
   критерий про список частей уточнён.
 
 ## Проверки
 
-- `uv run pytest -q` → `174 passed, 1 skipped` (полностью офлайн, Windows;
+- `uv run pytest -q` → `216 passed, 1 skipped` (полностью офлайн, Windows;
   полный suite на Linux не выполняется — `test_resolve_output_path_directory_with_trailing_separator`
   ждёт Windows-разделитель; CI-job `posix` поэтому запускает только
-  `tests/test_fb_skill_scripts.py` → `12 passed`)
+  `tests/test_fb_skill_scripts.py` → `14 passed`)
+- Живые проверки плана 0016: `html2fb2 <Habr 1076594> --images` → 2 `<binary>`,
+  `validate_fb2.py` → `VALID`; `html2fb2 https://github.com/justxor/Harness_ru
+  --crawl --images` → `VALID` (пропущенные SVG/внешние — warnings в stderr).
+- Байт-совместимость дефолта: вывод без новых флагов хеш-в-хеш равен базе
+  `2a195b6` на `pytex_article.html`/`semantic_article.html`.
 - `uv run html2fb2 "In\Карманная книга по TypeScript.url"` → файл собран;
   `validate_fb2.py` → `VALID`
 - Независимый аудит FB2: 8 верхних секций `part-1`…`part-8`; ровно 8
@@ -112,11 +146,24 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
 - План 0015: 3 параллельных Coder'а `opencode-go/deepseek-v4.1-flash`,
   3 итерации → `DONE`; Reviewer `opencode-go/minimax-m3.1-flash` → раунды 1–2
   `ACCEPT`, minors финального раунда закрыты этим же коммитом доставки.
+- План 0016: Coder `opencode-go/deepseek-v4.1-flash`, 3 итерации (обход,
+  GitHub-адаптер, изображения) → `DONE`; Reviewer
+  `opencode-go/minimax-m3.1-flash` → раунд 1 `CHANGES_REQUESTED` (3 major),
+  раунды 2–3 `ACCEPT`.
 
 ## Остаточные замечания / follow-up
 
-- Пакетный обход Habr, другие сайты, загрузка изображений — вне объёма
-  планов 0003–0008.
+- Обход страниц следует redirect через `follow_redirects=True`: хост проверяется
+  после перехода — заголовок чужого хоста запрашивается, тело не читается и не
+  включается; полный запрет требует ручного redirect-цикла.
+- README discovery — перебор имён×ref (до 10 HEAD-подобных 404-запросов);
+  дешевле HEAD-probe или GitHub API.
+- `convert.py` ~5300 строк: markdown-конвертер, crawl-сессию и image-пайплайн
+  стоит разнести по модулям при следующем крупном изменении.
+- Картинка только в таблице при `--images` даёт неиспользуемый `<binary>`
+  (таблица рендерится ASCII) — допустимо по XSD.
+- Поддержка прочих сайтов, произвольных GitHub-страниц (не корень репо),
+  авторизованного контента и видео — вне объёма планов 0003–0016.
 
 ## Как продолжить
 
