@@ -50,8 +50,33 @@ def load_fixture(name: str) -> str:
     return (FIXTURES / name).read_text(encoding="utf-8")
 
 
+def insert_after_nav_list(html: str, snippet: str) -> str:
+    """Insert *snippet* right after the parts table of contents."""
+    for match in re.finditer(r"<ul>.*?</ul>", html, flags=re.DOTALL):
+        block = match.group(0)
+        if all(
+            f"/blog/{article_id}/" in block
+            or f"/articles/{article_id}/" in block
+            for article_id in PART_FILES
+        ):
+            return f"{html[: match.end()]}\n{snippet}{html[match.end():]}"
+    raise AssertionError("parts navigation list not found in fixture")
+
+
 def parse_fb2(xml: str) -> etree._Element:
     return etree.fromstring(xml.encode("utf-8"))
+
+
+def internal_links(element: etree._Element) -> list[etree._Element]:
+    return [
+        link
+        for link in element.xpath(".//fb:a", namespaces=NS)
+        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    ]
+
+
+def internal_hrefs(element: etree._Element) -> list[str]:
+    return [link.get(f"{{{XLINK_NS}}}href") or "" for link in internal_links(element)]
 
 
 def normalize_text(text: str) -> str:
@@ -326,11 +351,7 @@ def test_habr_book_conversion_order_metadata_nested_sections_and_xsd(
 
     all_links = body.xpath(".//fb:a/@xlink:href", namespaces=NS)
     assert all("70000" not in href for href in all_links)
-    assert [
-        link.get(f"{{{XLINK_NS}}}href")
-        for link in chapter1.xpath(".//fb:a", namespaces=NS)
-        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
-    ] == ["#part-1", "#part-2", "#part-3"]
+    assert internal_hrefs(chapter1) == ["#part-1", "#part-2", "#part-3"]
     assert all("70000" not in href for href in chapter2.xpath(".//fb:a/@xlink:href", namespaces=NS))
     assert all("70000" not in href for href in chapter3.xpath(".//fb:a/@xlink:href", namespaces=NS))
     for expected_href in (
@@ -369,11 +390,7 @@ def test_habr_book_navigation_links_point_to_chapter_sections() -> None:
         "part-3",
     ]
 
-    nav_links = [
-        link
-        for link in sections[0].xpath(".//fb:a", namespaces=NS)
-        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
-    ]
+    nav_links = internal_links(sections[0])
     assert [link.get(f"{{{XLINK_NS}}}href") for link in nav_links] == [
         "#part-1",
         "#part-2",
@@ -468,12 +485,12 @@ def test_habr_book_dedupes_parts_and_ignores_foreign_links() -> None:
 
     # Смешанный список всё равно распознаётся: ссылки на включённые главы
     # локализованы, посторонние пункты сохранены внешними ссылками.
-    internal_hrefs = [
-        link.get(f"{{{XLINK_NS}}}href")
-        for link in sections[0].xpath(".//fb:a", namespaces=NS)
-        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
+    assert internal_hrefs(sections[0]) == [
+        "#part-1",
+        "#part-2",
+        "#part-3",
+        "#part-2",
     ]
-    assert internal_hrefs == ["#part-1", "#part-2", "#part-3", "#part-2"]
     all_hrefs = root.xpath("//fb:body//fb:a/@xlink:href", namespaces=NS)
     assert "https://habr.com/ru/companies/other/articles/999999/" in all_hrefs
     assert "https://example.org/part-9" in all_hrefs
@@ -514,8 +531,11 @@ def test_habr_book_rejects_gap_in_parts() -> None:
     with make_client(
         make_habr_handler(records, overrides={"700001": part1_html})
     ) as client:
-        with pytest.raises(ExtractionError, match="пропуск|неполн"):
+        with pytest.raises(ExtractionError) as exc_info:
             html_to_fb2(PART1_URL, client=client)
+    assert str(exc_info.value) == (
+        "Список частей неполный или с пропусками: отсутствует часть 2"
+    )
     assert PART3_URL in records
 
 
@@ -568,12 +588,8 @@ def test_habr_local_html_without_canonical_infers_blog_and_keeps_local_src_url(
     assert root.findtext(
         "./fb:description/fb:document-info/fb:src-url", namespaces=NS
     ) == local_html.resolve().as_uri()
-    internal_hrefs = [
-        link.get(f"{{{XLINK_NS}}}href")
-        for link in root.iter(f"{{{FB2_NS}}}a")
-        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
-    ]
-    assert "#part-2" in internal_hrefs and "#part-3" in internal_hrefs
+    hrefs = internal_hrefs(root)
+    assert "#part-2" in hrefs and "#part-3" in hrefs
 
 
 @pytest.mark.parametrize(
@@ -643,12 +659,7 @@ def test_habr_nav_item_two_links_only_chapter_link_localized() -> None:
     root = parse_fb2(xml)
     chapter1 = top_sections(root)[0]
 
-    internal_hrefs = [
-        link.get(f"{{{XLINK_NS}}}href")
-        for link in chapter1.xpath(".//fb:a", namespaces=NS)
-        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
-    ]
-    assert internal_hrefs == ["#part-1", "#part-2", "#part-3"]
+    assert internal_hrefs(chapter1) == ["#part-1", "#part-2", "#part-3"]
     assert "https://example.org/part-3" in chapter1.xpath(
         ".//fb:a/@xlink:href", namespaces=NS
     )
@@ -853,14 +864,10 @@ def test_habr_local_source_without_self_link_infers_internal_anchor(
         "./fb:description/fb:document-info/fb:src-url", namespaces=NS
     ) == local_html.resolve().as_uri()
     assert not any("700002" in url for url in records)
-    internal_hrefs = [
-        link.get(f"{{{XLINK_NS}}}href")
-        for link in root.iter(f"{{{FB2_NS}}}a")
-        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
-    ]
+    hrefs = internal_hrefs(root)
     # Оглавление части 1 ссылается на исходную часть 2: ссылка внутренняя,
     # хотя у локального источника нет собственного URL в навигации.
-    assert "#part-2" in internal_hrefs
+    assert "#part-2" in hrefs
 
     # Неоднозначные совпадения не угадываются: части 1 и 3 указывают для
     # части 2 разные статьи, поэтому внутренний якорь не создаётся.
@@ -879,12 +886,7 @@ def test_habr_local_source_without_self_link_infers_internal_anchor(
     ) as client:
         ambiguous_xml = html_to_fb2(local_html, client=client)
     ambiguous_root = parse_fb2(ambiguous_xml)
-    ambiguous_hrefs = [
-        link.get(f"{{{XLINK_NS}}}href")
-        for link in ambiguous_root.iter(f"{{{FB2_NS}}}a")
-        if (link.get(f"{{{XLINK_NS}}}href") or "").startswith("#")
-    ]
-    assert "#part-2" not in ambiguous_hrefs
+    assert "#part-2" not in internal_hrefs(ambiguous_root)
 
 
 def test_habr_repeated_nav_list_tidies_orphan_punctuation() -> None:
@@ -953,3 +955,342 @@ def test_habr_caption_inside_list_item_does_not_start_series() -> None:
         1,
     )
     assert extract_article(html, SINGLE_URL).chapters == []
+
+
+def test_habr_part1_repeated_nav_list_keeps_foreign_items() -> None:
+    # В части 1 оглавление остаётся один раз; из повторного списка
+    # удаляются только ссылки на включённые главы, внешние пункты и
+    # остальной текст статьи сохраняются.
+    repeated = (
+        "          <p>Другие части:</p><br/>\n"
+        "          <ul>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n"
+        "            <li>Смешанный пункт "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>.</li>\n"
+        '            <li><a href="https://example.org/other-nav">'
+        "Посторонняя ссылка</a></li>\n"
+        "          </ul><br/>\n"
+    )
+    part1_html = insert_after_nav_list(load_fixture("habr_part1.html"), repeated)
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter1 = top_sections(root)[0]
+    chapter1_text = normalize_text("".join(chapter1.itertext()))
+    assert internal_hrefs(chapter1) == ["#part-1", "#part-2", "#part-3"]
+    assert chapter1_text.count("Часть 2. Типы на каждый день") == 1
+    assert chapter1_text.count("Часть 3. Сужение типов") == 1
+    assert "Другие части" in chapter1_text
+    assert "Смешанный пункт." in chapter1_text
+    assert "Посторонняя ссылка" in chapter1_text
+    for expected in (
+        "Введение первой части:",
+        "Проверка статических типов",
+        "Текст раздела про статические типы.",
+        "Подзаголовок с кодом",
+        "Текст второго раздела первой части.",
+    ):
+        assert expected in chapter1_text
+    hrefs = chapter1.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert "https://example.org/other-nav" in hrefs
+    assert "https://example.org/ts-docs" in hrefs
+    assert not any("70000" in href for href in hrefs)
+
+
+def test_habr_part1_empty_repeated_nav_list_is_removed() -> None:
+    # Опустевший повторный список в части 1 удаляется вместе с подписью,
+    # а оглавление и остальной текст остаются.
+    repeated = (
+        "          <h3>Другие части:</h3><br/>\n"
+        "          <ul>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a></li>\n"
+        "          </ul><br/>\n"
+    )
+    part1_html = insert_after_nav_list(load_fixture("habr_part1.html"), repeated)
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter1 = top_sections(root)[0]
+    chapter1_text = normalize_text("".join(chapter1.itertext()))
+    assert internal_hrefs(chapter1) == ["#part-1", "#part-2", "#part-3"]
+    assert "Другие части" not in chapter1_text
+    assert chapter1_text.count("Часть 2. Типы на каждый день") == 1
+    assert chapter1_text.count("Часть 3. Сужение типов") == 1
+    assert "Введение первой части:" in chapter1_text
+    assert "Текст второго раздела первой части." in chapter1_text
+
+
+def test_habr_part1_repeated_nav_list_ignores_empty_wrapper_for_punctuation() -> None:
+    # Пустая исходная обёртка не становится маркером удалённой ссылки и не
+    # затрагивает намеренные скобки в постороннем пункте повторного списка.
+    repeated = (
+        "          <p>Другие части:</p>\n"
+        "          <ul>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n"
+        "            <li>Посторонний пункт (<strong></strong>) и (»</li>\n"
+        "          </ul>\n"
+    )
+    part1_html = insert_after_nav_list(load_fixture("habr_part1.html"), repeated)
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter1 = top_sections(root)[0]
+    chapter1_text = normalize_text("".join(chapter1.itertext()))
+    assert internal_hrefs(chapter1) == ["#part-1", "#part-2", "#part-3"]
+    assert "Другие части" in chapter1_text
+    assert "Посторонний пункт () и (»" in chapter1_text
+    assert chapter1_text.count("Часть 2. Типы на каждый день") == 1
+    hrefs = chapter1.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert not any("70000" in href for href in hrefs)
+
+
+def test_habr_repeated_nav_list_cleans_sequential_chapter_links() -> None:
+    # Последовательные удалённые ссылки с разделителями не оставляют
+    # пустых скобок или висящих запятых; соседний текст сохраняется.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Списки ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>).</li>\n"
+        "            <li>До "
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>. После</li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "Списки." in chapter3_text
+    assert "До. После" in chapter3_text
+    for artifact in ("Списки (", "(,", ", .", ",.", "()", "До ,", "До ."):
+        assert artifact not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_cleans_whitespace_around_removed_links() -> None:
+    # Табы и переносы строк в исходном HTML не мешают очистке границ
+    # удалённых ссылок и не оставляют лишних разделителей.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Пробелы\n\t("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>,\n\t"
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>\n\t).\n\tПосле</li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "Пробелы. После" in chapter3_text
+    for artifact in ("Пробелы .", "(,", ", .", ",.", "()"):
+        assert artifact not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_preserves_whitespace_after_removed_brackets() -> None:
+    # Пробел, таб и перенос строки после закрывающей скобки разделяют слова
+    # выжившего текста; хвостовой разделитель после последней ссылки закрыт.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Пробел ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>) следом</li>\n"
+        "            <li>Цифра ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>) 5</li>\n"
+        "            <li>Таб ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>)\tследом</li>\n"
+        "            <li>Перенос ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>)\n\tследом</li>\n"
+        "            <li>Хвост ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>,)</li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    for expected in (
+        "Пробел следом",
+        "Цифра 5",
+        "Таб следом",
+        "Перенос следом",
+        "Хвост",
+    ):
+        assert expected in chapter3_text
+    for artifact in (
+        "Пробелследом",
+        "Цифра5",
+        "Табследом",
+        "Переносследом",
+        "(,)",
+        "Хвост (",
+    ):
+        assert artifact not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_removes_opener_without_closing_bracket() -> None:
+    # Хвостовой разделитель без закрывающей скобки не оставляет пустую
+    # открывающую скобку; конец строки после ссылок тоже очищается.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Хвост ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>, </li>\n"
+        "            <li>Конец ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "Хвост" in chapter3_text
+    assert "Конец" in chapter3_text
+    for artifact in (
+        "Хвост (",
+        "Хвост ,",
+        "Конец (",
+        "(,",
+        ", )",
+    ):
+        assert artifact not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_keeps_opener_and_word_before_removed_link() -> None:
+    # Выжившее слово между открывающей скобкой и удалённой ссылкой
+    # сохраняет скобку и слово; очищается только хвостовой разделитель.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>A (word "
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, </li>\n"
+        "            <li>B (word "
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a></li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "A (word" in chapter3_text
+    assert "B (word" in chapter3_text
+    assert "A word" not in chapter3_text
+    assert "B word" not in chapter3_text
+    assert "A (word ," not in chapter3_text
+    assert "B (word ," not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_removes_h3_caption_with_list() -> None:
+    # Подпись "Другие части" в h3 из частей 2+ удаляется вместе с
+    # опустевшим навигационным списком; остальной текст сохраняется.
+    part2_html = load_fixture("habr_part2.html").replace(
+        "<p>Другие части:</p>", "<h3>Другие части:</h3>", 1
+    )
+    assert "<h3>Другие части:</h3>" in part2_html
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700002": part2_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter2 = top_sections(root)[1]
+    chapter2_text = normalize_text("".join(chapter2.itertext()))
+    assert "Другие части" not in chapter2_text
+    assert "Часть 1. Основы" not in chapter2_text
+    assert "Часть 3. Сужение типов" not in chapter2_text
+    for expected in (
+        "Мы продолжаем серию публикаций перевода",
+        "Обратите внимание",
+        "Уникальный текст второй части.",
+        "Текст про примитивы string и number.",
+        "Текст про массивы и MDN.",
+    ):
+        assert expected in chapter2_text
+    chapter2_hrefs = chapter2.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert "https://developer.mozilla.org/ru/docs/Web/JavaScript" in chapter2_hrefs
+    assert not any("70000" in href for href in chapter2_hrefs)
+
+
+def test_habr_repeated_nav_list_preserves_unrelated_punctuation() -> None:
+    # Очистка пунктуации касается только места удалённой ссылки: пробел
+    # перед знаком и непарное "(»" в остальном тексте пункта сохраняются.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Намеренный текст с пробелом . и сочетание (» "
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3 = top_sections(root)[2]
+    chapter3_text = normalize_text("".join(chapter3.itertext()))
+    assert "Намеренный текст с пробелом . и сочетание (»" in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+    assert "Текст про тип never." in chapter3_text
+    assert not any(
+        "700002" in href
+        for href in chapter3.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    )

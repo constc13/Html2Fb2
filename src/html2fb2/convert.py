@@ -1171,6 +1171,10 @@ def _same_heading_text(left: str, right: str) -> bool:
     return _normalize_space(left).casefold() == _normalize_space(right).casefold()
 
 
+def _article_key(blog: str, article_id: str) -> tuple[str, str]:
+    return (blog.casefold(), article_id)
+
+
 def _book_title_from_chapter_title(title: str) -> str:
     normalized = _normalize_space(title)
     match = _HABR_PART_TITLE_RE.search(normalized)
@@ -1264,13 +1268,12 @@ def _extract_habr_chapter_links(
     by_part: dict[int, ChapterLink] = {}
     by_article: dict[tuple[str, str], ChapterLink] = {}
     for link in candidates:
-        article_key = (link.blog.casefold(), link.article_id)
+        article_key = _article_key(link.blog, link.article_id)
         existing_part = by_part.get(link.part)
         existing_article = by_article.get(article_key)
         if existing_part is not None:
-            if (
-                existing_part.blog.casefold(),
-                existing_part.article_id,
+            if _article_key(
+                existing_part.blog, existing_part.article_id
             ) != article_key:
                 raise ExtractionError(
                     f"Конфликт списка частей: часть {link.part} указывает "
@@ -1399,7 +1402,7 @@ def _link_chapter_part(
     ref = _parse_habr_article_url(link.href)
     if ref is None:
         return None
-    if (ref.blog.casefold(), ref.article_id) != key:
+    if _article_key(ref.blog, ref.article_id) != key:
         return None
     return part
 
@@ -1441,15 +1444,25 @@ def _localize_navigation_list(
     )
 
 
+class _RemovedLink:
+    """Marker for a chapter link removed from a repeated navigation list."""
+
+    __slots__ = ()
+
+
+_REMOVED_LINK = _RemovedLink()
+
+
 def _remove_chapter_links(
     nodes: list[Inline], chapter_keys: dict[int, tuple[str, str]]
-) -> list[Inline]:
-    kept: list[Inline] = []
+) -> list[Inline | _RemovedLink]:
+    kept: list[Inline | _RemovedLink] = []
     for node in nodes:
         if (
             isinstance(node, Link)
             and _link_chapter_part(node, chapter_keys) is not None
         ):
+            kept.append(_REMOVED_LINK)
             continue
         if isinstance(node, _INLINE_WRAPPERS):
             node = replace(
@@ -1472,22 +1485,142 @@ def _has_inline_content(nodes: list[Inline]) -> bool:
     return False
 
 
-def _cleanup_orphan_punctuation(nodes: list[Inline]) -> list[Inline]:
-    """Drop punctuation left dangling after chapter links were removed."""
-    cleaned: list[Inline] = []
+_ORPHAN_AFTER_PUNCTUATION = ".,;:!?…»)]}"
+_ORPHAN_BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}", "«": "»"}
+_LINK_BOUNDARY_WS = " \t\r\n\f\v"
+
+
+def _rstrip_link_ws(text: str) -> str:
+    return text.rstrip(_LINK_BOUNDARY_WS)
+
+
+def _lstrip_link_ws(text: str) -> str:
+    return text.lstrip(_LINK_BOUNDARY_WS)
+
+
+def _contains_removed_link(nodes: list[Inline | _RemovedLink]) -> bool:
     for node in nodes:
-        if isinstance(node, Text):
-            text = re.sub(r"\s+([.,;:!?…»)\]}])", r"\1", node.text)
-            text = re.sub(r"[(\[{«]\s*[)\]}»]", "", text)
-            if text:
-                cleaned.append(Text(text))
+        if node is _REMOVED_LINK:
+            return True
+        if isinstance(node, _INLINE_WRAPPERS) and _contains_removed_link(node.children):
+            return True
+    return False
+
+
+def _is_removed_link_separator(text: str) -> bool:
+    return re.fullmatch(r"[\s,;]*", text) is not None
+
+
+def _is_orphan_link_tail(text: str) -> bool:
+    return all(
+        char.isspace() or char in _ORPHAN_AFTER_PUNCTUATION for char in text
+    )
+
+
+def _cleanup_orphan_punctuation(
+    nodes: list[Inline | _RemovedLink],
+) -> list[Inline]:
+    """Drop punctuation left dangling around removed chapter links.
+
+    Only actual removed links are marked with ``_REMOVED_LINK``; empty
+    original wrappers are dropped without becoming markers. Runs of removed
+    links separated by commas/semicolons or whitespace collapse to a single
+    marker. Only text directly adjacent to a marker is touched: whitespace
+    before trailing punctuation is trimmed, a trailing comma/semicolon after
+    the removed links is dropped when only punctuation or a bracket follows,
+    and an empty matching bracket pair around the removed links is dropped.
+    Other text, including unmatched bracket combinations, stays intact.
+    """
+    resolved: list[Inline | _RemovedLink] = []
+    for node in nodes:
+        if node is _REMOVED_LINK:
+            resolved.append(_REMOVED_LINK)
+        elif isinstance(node, Text):
+            resolved.append(Text(node.text))
+        else:
+            had_removed = _contains_removed_link(node.children)
+            children = _cleanup_orphan_punctuation(node.children)
+            if children:
+                resolved.append(replace(node, children=children))
+            elif had_removed:
+                resolved.append(_REMOVED_LINK)
+
+    collapsed: list[Inline | _RemovedLink] = []
+    index = 0
+    while index < len(resolved):
+        node = resolved[index]
+        if node is not _REMOVED_LINK:
+            collapsed.append(node)
+            index += 1
             continue
-        if isinstance(node, _INLINE_WRAPPERS):
-            node = replace(
-                node, children=_cleanup_orphan_punctuation(node.children)
-            )
-        cleaned.append(node)
-    return cleaned
+        while (
+            index + 2 < len(resolved)
+            and isinstance(resolved[index + 1], Text)
+            and _is_removed_link_separator(resolved[index + 1].text)
+            and resolved[index + 2] is _REMOVED_LINK
+        ):
+            index += 2
+        collapsed.append(_REMOVED_LINK)
+        index += 1
+    resolved = collapsed
+
+    for index, node in enumerate(resolved):
+        if node is not _REMOVED_LINK:
+            continue
+        prev = resolved[index - 1] if index > 0 else None
+        next_node = resolved[index + 1] if index + 1 < len(resolved) else None
+        if not isinstance(prev, Text):
+            continue
+        if next_node is None:
+            prev_text = _rstrip_link_ws(prev.text)
+            if prev_text and prev_text[-1] in _ORPHAN_BRACKET_PAIRS:
+                resolved[index - 1] = Text(_rstrip_link_ws(prev_text[:-1]))
+            continue
+        if not isinstance(next_node, Text):
+            continue
+        prev_text = _rstrip_link_ws(prev.text)
+        next_text = _lstrip_link_ws(next_node.text)
+        changed = False
+        while True:
+            if next_text.startswith((",", ";")):
+                tail = _lstrip_link_ws(next_text[1:])
+                if not tail or tail[0] in _ORPHAN_AFTER_PUNCTUATION:
+                    next_text = tail
+                    changed = True
+                    continue
+            if (
+                prev_text
+                and next_text
+                and _ORPHAN_BRACKET_PAIRS.get(prev_text[-1]) == next_text[0]
+            ):
+                prev_text = _rstrip_link_ws(prev_text[:-1])
+                next_text = next_text[1:]
+                changed = True
+                continue
+            break
+        if (
+            prev_text
+            and prev_text[-1] in _ORPHAN_BRACKET_PAIRS
+            and _is_orphan_link_tail(next_text)
+        ):
+            prev_text = _rstrip_link_ws(prev_text[:-1])
+            next_text = ""
+            changed = True
+        elif next_text and next_text[0] in _ORPHAN_AFTER_PUNCTUATION:
+            prev_text = _rstrip_link_ws(prev_text)
+            changed = True
+        if changed:
+            resolved[index - 1] = Text(prev_text)
+            resolved[index + 1] = Text(next_text)
+
+    result: list[Inline] = []
+    for node in resolved:
+        if node is _REMOVED_LINK:
+            continue
+        if isinstance(node, Text) and not node.text:
+            continue
+        result.append(node)
+    return result
 
 
 def _strip_navigation_list(
@@ -1501,9 +1634,10 @@ def _strip_navigation_list(
     items: list[ListItem] = []
     for item in block.items:
         inlines = _normalize_inlines(
-            _remove_chapter_links(item.inlines, chapter_keys)
+            _cleanup_orphan_punctuation(
+                _remove_chapter_links(item.inlines, chapter_keys)
+            )
         )
-        inlines = _normalize_inlines(_cleanup_orphan_punctuation(inlines))
         children: list[ListBlock] = []
         for child in item.children:
             stripped_child = _strip_navigation_list(child, chapter_keys)
@@ -1564,39 +1698,42 @@ def _clean_chapter_blocks(
         )
         for index, block in enumerate(blocks)
     ]
-    # In parts 2+ the repeated navigation list loses only its chapter links;
-    # it survives when any other item content remains.
+    # The first navigation list in part 1 is the table of contents. Repeated
+    # lists in part 1 and every list in parts 2+ lose only their chapter
+    # links/items; they survive when any other content remains.
+    repeated_nav = [False] * len(blocks)
     stripped_nav: dict[int, ListBlock | None] = {}
-    if part != 1:
-        for index, block in enumerate(blocks):
-            if nav_flags[index] and isinstance(block, ListBlock):
-                stripped_nav[index] = _strip_navigation_list(block, chapter_keys)
-    cleaned: list[Block] = []
     nav_seen = False
     for index, block in enumerate(blocks):
-        if part != 1:
-            # Drop only the emptied navigation list and its caption; keep
-            # everything else intact.
-            if nav_flags[index]:
+        if not nav_flags[index]:
+            continue
+        if part == 1 and not nav_seen:
+            nav_seen = True
+            continue
+        repeated_nav[index] = True
+        if isinstance(block, ListBlock):
+            stripped_nav[index] = _strip_navigation_list(block, chapter_keys)
+
+    cleaned: list[Block] = []
+    for index, block in enumerate(blocks):
+        if nav_flags[index]:
+            if repeated_nav[index]:
+                # Drop only the emptied navigation list; keep everything else.
                 replacement = stripped_nav.get(index)
                 if replacement is not None:
                     cleaned.append(replacement)
                 continue
-            if (
-                caption_flags[index]
-                and index + 1 < len(blocks)
-                and nav_flags[index + 1]
-                and stripped_nav.get(index + 1) is None
-            ):
-                continue
-            cleaned.append(block)
-            continue
-        if nav_flags[index]:
-            if nav_seen:
-                continue
-            nav_seen = True
             if isinstance(block, ListBlock):
                 block = _localize_navigation_list(block, chapter_keys)
+            cleaned.append(block)
+            continue
+        if (
+            caption_flags[index]
+            and index + 1 < len(blocks)
+            and repeated_nav[index + 1]
+            and stripped_nav.get(index + 1) is None
+        ):
+            continue
         cleaned.append(block)
     return cleaned
 
@@ -1632,9 +1769,8 @@ def _build_book(
     source_link: ChapterLink | None = None
     if source_ref is not None:
         for ref in refs:
-            if (
-                ref.blog.casefold() == source_ref.blog.casefold()
-                and ref.article_id == source_ref.article_id
+            if _article_key(ref.blog, ref.article_id) == _article_key(
+                source_ref.blog, source_ref.article_id
             ):
                 source_link = ref
                 break
@@ -1670,7 +1806,6 @@ def _build_book(
                     source_link.title,
                     source_article.source_url,
                 )
-                source_title = source_link.title
             else:
                 raise ExtractionError(
                     f"Конфликт списка частей: исходная статья является частью "
@@ -1699,10 +1834,9 @@ def _build_book(
         chapter = extract_article(html, ref.url)
         _check_chapter_matches(chapter, ref.part, ref.title, ref.url)
         loaded_ref = _parse_habr_article_url(chapter.source_url)
-        if loaded_ref is not None and (
-            loaded_ref.blog.casefold() != ref.blog.casefold()
-            or loaded_ref.article_id != ref.article_id
-        ):
+        if loaded_ref is not None and _article_key(
+            loaded_ref.blog, loaded_ref.article_id
+        ) != _article_key(ref.blog, ref.article_id):
             raise ExtractionError(
                 f"Загруженная статья не совпадает со ссылкой на часть "
                 f"{ref.part}: {ref.url}"
@@ -1730,11 +1864,10 @@ def _build_book(
     # exact articles; anything else stays an external link.
     chapter_keys: dict[int, tuple[str, str]] = {}
     for ref in refs:
-        chapter_keys[ref.part] = (ref.blog.casefold(), ref.article_id)
+        chapter_keys[ref.part] = _article_key(ref.blog, ref.article_id)
     if source_link is not None and source_link.part not in chapter_keys:
-        chapter_keys[source_link.part] = (
-            source_link.blog.casefold(),
-            source_link.article_id,
+        chapter_keys[source_link.part] = _article_key(
+            source_link.blog, source_link.article_id
         )
     source_key = chapter_keys.get(source_part)
     if source_key is None or not source_key[0] or not source_key[1]:
@@ -1747,7 +1880,7 @@ def _build_book(
                 if link.part == source_part and _same_heading_text(
                     link.title, source_title
                 ):
-                    inferred.add((link.blog.casefold(), link.article_id))
+                    inferred.add(_article_key(link.blog, link.article_id))
         if len(inferred) == 1:
             chapter_keys[source_part] = next(iter(inferred))
     chapters: list[Article] = []
