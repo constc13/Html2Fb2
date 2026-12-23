@@ -2,7 +2,7 @@
 
 - **Дата:** 2026-12-23
 - **Ветка:** `main`
-- **Последний коммит:** доставка 0009 (этот коммит, см. `git log -1`)
+- **Последний коммит:** доставка 0015 (этот коммит, см. `git log -1`)
 - **Рабочее дерево:** чистое
 - **Пуш:** выполнен; `main` синхронизирован с `origin/main`
 
@@ -12,7 +12,13 @@
 Standards/Spec ревью), `0005` (краевые случаи Habr-серий), `0006` (minor
 замечания ревью 0005), `0007` (дочистка замечаний 0004–0006), `0008`
 (minor-замечания ревью 0007) и `0009` (оставшиеся minor ревью 0008)
-реализованы, проверены и отмечены `done`.
+реализованы, проверены и отмечены `done`. Планы `0010` (адаптация
+`mr`/`mr-full` под GitHub), `0011` (замечания аудита репозитория), `0012`
+(CI в GitHub Actions), `0013` (остаточные follow-up: лимит Habr, ZIP
+case-collisions, тесты атомарности, SHA-пины CI), `0014` (лимит номера части
+только для подтверждённых ссылок серии) и `0015` (даты глав в FB2, баланс
+скобок и смежные ссылки в очистке навигации, ZIP `xb`+NFC, POSIX job в CI)
+реализованы и проверены; 0010–0014 отмечены `done`.
 
 Итоговое поведение сборщика Habr-серий (`src/html2fb2/convert.py`):
 
@@ -45,17 +51,20 @@ Standards/Spec ревью), `0005` (краевые случаи Habr-серий)
 ## Ключевые файлы
 
 - `src/html2fb2/convert.py` — Habr-извлечение, сборка книги, внутренние ссылки.
-- `tests/test_habr.py` — 37 тестов по Habr-сценарию (офлайн, `MockTransport`).
+- `tests/test_habr.py` — 47 тестов по Habr-сценарию (офлайн, `MockTransport`).
 - `tests/fixtures/habr_part1.html`, `habr_part2.html`, `habr_part3.html`,
   `habr_single.html` — локальные fixtures.
-- `plans/0004-review-remediations.md` … `plans/0009-final-minor-cleanup.md` —
-  планы со статусом `done` и разделами «Результат»;
-  `plans/0003-karmannaya-kniga-typescript.md` — критерий про список частей
-  уточнён.
+- `plans/0004-review-remediations.md` … `plans/0015-remaining-minor-followups.md` —
+  планы 0004–0015 (0004–0014 со статусом `done` и разделами «Результат»;
+  0015 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
+  критерий про список частей уточнён.
 
 ## Проверки
 
-- `uv run pytest -q` → `150 passed` (полностью офлайн)
+- `uv run pytest -q` → `174 passed, 1 skipped` (полностью офлайн, Windows;
+  полный suite на Linux не выполняется — `test_resolve_output_path_directory_with_trailing_separator`
+  ждёт Windows-разделитель; CI-job `posix` поэтому запускает только
+  `tests/test_fb_skill_scripts.py` → `12 passed`)
 - `uv run html2fb2 "In\Карманная книга по TypeScript.url"` → файл собран;
   `validate_fb2.py` → `VALID`
 - Независимый аудит FB2: 8 верхних секций `part-1`…`part-8`; ровно 8
@@ -90,21 +99,24 @@ Standards/Spec ревью), `0005` (краевые случаи Habr-серий)
   Reviewer `opencode-go/minimax-m3.1-flash` → `ACCEPT` (5 minor, не блокируют).
 - Итоговое двухосевое ревью `2191212..` (code-review): Standards — `ACCEPT`
   с замечаниями; Spec — `Pass with findings`; оба учтены в 0007/0008.
+- План 0011: Coder `opencode-go/deepseek-v4.1-flash` → `DONE`; Reviewer
+  `opencode-go/minimax-m3.1-flash` → `ACCEPT` (5 minor follow-up, закрыты
+  планами 0013–0014).
+- План 0012: Coder `opencode-go/deepseek-v4.1-flash` → `DONE`; Reviewer
+  `opencode-go/minimax-m3.1-flash` → `ACCEPT` после фикса node20 (actions
+  обновлены до node24).
+- План 0013: 3 параллельных Coder'а `opencode-go/deepseek-v4.1-flash` →
+  `DONE`; Reviewer `opencode-go/minimax-m3.1-flash` → `ACCEPT`.
+- План 0014: Coder `opencode-go/deepseek-v4.1-flash`, 1 итерация → `DONE`;
+  Reviewer `opencode-go/minimax-m3.1-flash` → `ACCEPT`.
+- План 0015: 3 параллельных Coder'а `opencode-go/deepseek-v4.1-flash`,
+  3 итерации → `DONE`; Reviewer `opencode-go/minimax-m3.1-flash` → раунды 1–2
+  `ACCEPT`, minors финального раунда закрыты этим же коммитом доставки.
 
 ## Остаточные замечания / follow-up
 
-- Даты публикации частей извлекаются, но в FB2 не выводятся.
-- Проверка полноты списка частей выполняется после загрузки всех глав
-  (можно перенести до сетевых запросов).
-- При выжившем слове после удалённой группы остаётся артефакт вида `A (, B`
-  (baseline давал `A (,, B`; не блокирует).
-- Смежные удалённые ссылки без разделителя (`A (<l1><l2>, B`) не схлопываются:
-  остаётся `A (, B`.
-- Новая ветка очистки opener'а может оставить парную закрывающую скобку позже в
-  тексте (`A (<l1>, B)` → `A B)`); не регрессия, но несимметрично.
-- Docstring `_cleanup_orphan_punctuation` не описывает ветку opener+separator.
-- Helper `insert_after_nav_list` прекращает поиск на незакрытом более раннем
-  `<ul>` и не поддерживает `>` внутри значения атрибута.
+- Check `posix`: вручную добавить в required checks после первого зелёного
+  прогона job в GitHub Actions (plan 0015).
 - Пакетный обход Habr, другие сайты, загрузка изображений — вне объёма
   планов 0003–0008.
 

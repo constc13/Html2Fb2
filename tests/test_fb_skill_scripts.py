@@ -2,6 +2,7 @@ import io
 import os
 import stat
 import sys
+import unicodedata
 import zipfile
 from pathlib import Path
 
@@ -16,16 +17,30 @@ import fb2_utils  # noqa: E402
 import validate_fb2  # noqa: E402
 
 
+MINIMAL_FB2 = (
+    '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+    "<body><section><p>Text.</p></section></body>"
+    "</FictionBook>"
+).encode("utf-8")
+
+
+class FailingTree:
+    """XML tree stub that writes a partial file and then fails."""
+
+    def write(self, path, **kwargs):
+        with open(path, "wb") as f:
+            f.write(b"partial")
+        raise RuntimeError("write failed")
+
+
+def _casefold(path):
+    return unicodedata.normalize("NFC", str(Path(path))).casefold()
+
+
 def test_write_atomic_keeps_original_on_error(tmp_path):
     target = tmp_path / "book.fb2"
     original = b"<FictionBook>original</FictionBook>"
     target.write_bytes(original)
-
-    class FailingTree:
-        def write(self, path, **kwargs):
-            with open(path, "wb") as f:
-                f.write(b"partial")
-            raise RuntimeError("write failed")
 
     with pytest.raises(RuntimeError):
         cleanup_fb2.write_atomic(FailingTree(), str(target))
@@ -45,12 +60,65 @@ def test_extract_fb2_from_zip_same_basename_uses_first(tmp_path):
     extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
 
     assert [name for _, name in extracted] == ["a/book.fb2", "b/book.fb2"]
-    assert len({path for path, _ in extracted}) == 2
+    assert [Path(path).name.casefold() for path, _ in extracted] == ["book.fb2", "book_1.fb2"]
+    assert len({_casefold(path) for path, _ in extracted}) == 2
     assert Path(extracted[0][0]).read_bytes() == b"first"
     assert Path(extracted[1][0]).read_bytes() == b"second"
 
 
-def test_extract_fb2_from_zip_case_only_names_stay_distinct(tmp_path):
+def test_extract_fb2_from_zip_nfc_nfd_names_keep_both_contents(tmp_path):
+    # _path_key is platform-independent, so the NFD entry always collides with
+    # the NFC one and always gets a suffix; keys are unique and no content is lost.
+    nfc_name = "caf\u00e9.fb2"
+    nfd_name = "cafe\u0301.fb2"
+    zip_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr(nfc_name, b"nfc")
+        zf.writestr(nfd_name, b"nfd")
+
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+    extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
+
+    assert len(extracted) == 2
+    assert len({_casefold(path) for path, _ in extracted}) == 2
+    contents = {p.read_bytes() for p in target_dir.iterdir() if p.is_file()}
+    assert contents == {b"nfc", b"nfd"}
+
+
+def test_extract_fb2_from_zip_creates_missing_target_dir(tmp_path):
+    zip_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("a/book.fb2", b"data")
+
+    target_dir = tmp_path / "missing" / "out"
+    extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
+
+    assert target_dir.is_dir()
+    assert [name for _, name in extracted] == ["a/book.fb2"]
+    assert Path(extracted[0][0]).read_bytes() == b"data"
+
+
+def test_extract_fb2_from_zip_existing_directory_named_like_member(tmp_path):
+    zip_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("book.fb2", b"data")
+
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+    blocker = target_dir / "book.fb2"
+    blocker.mkdir()
+    extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
+
+    # The exact member name is a directory: the pre-scan occupies its key,
+    # the FB2 lands in a suffixed name and the directory stays intact.
+    assert [Path(path).name for path, _ in extracted] == ["book_1.fb2"]
+    assert Path(extracted[0][0]).read_bytes() == b"data"
+    assert blocker.is_dir()
+    assert not (target_dir / "book.fb2").is_file()
+
+
+def test_extract_fb2_from_zip_case_only_names_get_suffixed(tmp_path):
     zip_path = tmp_path / "archive.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
         zf.writestr("a/Book.fb2", b"first")
@@ -61,7 +129,53 @@ def test_extract_fb2_from_zip_case_only_names_stay_distinct(tmp_path):
     extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
 
     assert [name for _, name in extracted] == ["a/Book.fb2", "b/book.fb2"]
-    assert len({path for path, _ in extracted}) == 2
+    assert len({_casefold(path) for path, _ in extracted}) == 2
+    assert Path(extracted[0][0]).name == "Book.fb2"
+    assert Path(extracted[1][0]).name.casefold() == "book_1.fb2"
+    assert Path(extracted[0][0]).read_bytes() == b"first"
+    assert Path(extracted[1][0]).read_bytes() == b"second"
+
+
+def test_extract_fb2_from_zip_keeps_existing_target_file(tmp_path):
+    zip_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("a/Book.fb2", b"from zip")
+
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+    existing = target_dir / "book.fb2"
+    existing.write_bytes(b"user file")
+
+    extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
+
+    assert [name for _, name in extracted] == ["a/Book.fb2"]
+    assert existing.read_bytes() == b"user file"
+    assert _casefold(extracted[0][0]) != _casefold(existing)
+    assert Path(extracted[0][0]).name.casefold() == "book_1.fb2"
+    assert Path(extracted[0][0]).read_bytes() == b"from zip"
+
+
+def test_extract_fb2_from_zip_suffix_sequence_skips_existing(tmp_path):
+    zip_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("a/book.fb2", b"first")
+        zf.writestr("b/book.fb2", b"second")
+
+    target_dir = tmp_path / "out"
+    target_dir.mkdir()
+    existing_book = target_dir / "book.fb2"
+    existing_book.write_bytes(b"user book")
+    existing_suffix = target_dir / "book_1.fb2"
+    existing_suffix.write_bytes(b"user book 1")
+
+    extracted = fb2_utils.extract_fb2_from_zip(str(zip_path), str(target_dir))
+
+    assert [name for _, name in extracted] == ["a/book.fb2", "b/book.fb2"]
+    names = [Path(path).name.casefold() for path, _ in extracted]
+    assert names == ["book_2.fb2", "book_3.fb2"]
+    assert len({_casefold(path) for path, _ in extracted}) == 2
+    assert existing_book.read_bytes() == b"user book"
+    assert existing_suffix.read_bytes() == b"user book 1"
     assert Path(extracted[0][0]).read_bytes() == b"first"
     assert Path(extracted[1][0]).read_bytes() == b"second"
 
@@ -82,24 +196,11 @@ def test_extract_fb2_from_zip_drive_path_stays_inside_target(tmp_path):
     assert {p.name for p in tmp_path.iterdir()} == {"archive.zip", "out"}
 
 
-MINIMAL_FB2 = (
-    '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
-    "<body><section><p>Text.</p></section></body>"
-    "</FictionBook>"
-).encode("utf-8")
-
-
 def test_process_file_keeps_original_on_write_error(tmp_path, monkeypatch):
     inp = tmp_path / "book.fb2"
     inp.write_bytes(MINIMAL_FB2)
     original = inp.read_bytes()
     real_write_atomic = cleanup_fb2.write_atomic
-
-    class FailingTree:
-        def write(self, path, **kwargs):
-            with open(path, "wb") as f:
-                f.write(b"partial")
-            raise RuntimeError("write failed")
 
     def failing_write_atomic(tree, outpath):
         real_write_atomic(FailingTree(), outpath)

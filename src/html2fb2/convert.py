@@ -1218,11 +1218,24 @@ def _parse_habr_article_url(url: str) -> _HabrArticleRef | None:
     return _HabrArticleRef(blog=blog, article_id=article_id, canonical_url=canonical)
 
 
+def _normalize_part_number_digits(raw: str) -> str:
+    """Normalize a decimal part number string: strip leading zeros, keep "0"."""
+    return raw.lstrip("0") or "0"
+
+
 def _parse_part_label_raw(text: str) -> tuple[str, str] | None:
+    """Parse a "Часть N. Title" link label without converting N to int.
+
+    The normalized decimal string is returned so candidate links can be
+    collected without parsing arbitrarily long digit strings. The length and
+    ``_MAX_HABR_PART`` limits are enforced later by the strict part-number
+    conversion, once the page is confirmed as a series or a title is checked.
+    Part 0 is rejected here because it can never name a chapter.
+    """
     match = _HABR_PART_LABEL_RE.match(_normalize_space(text))
     if match is None:
         return None
-    part = match.group(1).lstrip("0") or "0"
+    part = _normalize_part_number_digits(match.group(1))
     if part == "0":
         return None
     return part, match.group(2).strip()
@@ -1278,8 +1291,13 @@ _NESTED_CAPTION_CONTAINERS = ("li", "ul", "ol", "table", "pre")
 _MAX_HABR_PART = 1000
 
 
-def _parse_part_number(raw: str) -> int | None:
-    normalized = raw.lstrip("0") or "0"
+def _part_number_value(raw: str) -> int:
+    """Convert a decimal part string to int, enforcing the size limit.
+
+    The length check runs before ``int()`` so oversized digit strings from
+    untrusted HTML are rejected without allocating a large integer.
+    """
+    normalized = _normalize_part_number_digits(raw)
     if len(normalized) > len(str(_MAX_HABR_PART)):
         raise ExtractionError(f"Слишком большой номер части: {normalized[:16]}…")
     part = int(normalized)
@@ -1287,6 +1305,11 @@ def _parse_part_number(raw: str) -> int | None:
         raise ExtractionError(
             f"Слишком большой номер части: {part} (максимум {_MAX_HABR_PART})"
         )
+    return part
+
+
+def _parse_part_number(raw: str) -> int | None:
+    part = _part_number_value(raw)
     if part < 1:
         return None
     return part
@@ -1406,9 +1429,8 @@ def _extract_habr_chapter_links(
         return []
     chapters: dict[int, ChapterLink] = {}
     for raw_part, candidate in by_part.items():
-        part = _parse_part_number(raw_part)
-        if part is None:
-            continue
+        # _parse_part_label_raw already rejected "0", so this is always >= 1.
+        part = _part_number_value(raw_part)
         chapters[part] = ChapterLink(
             part=part,
             title=candidate.title,
@@ -1495,26 +1517,35 @@ def _iter_inline_links(nodes: list[Inline]) -> Iterator[Link]:
             yield from _iter_inline_links(node.children)
 
 
-def _link_chapter_part(
-    link: Link, chapter_keys: dict[int, tuple[str, str]]
-) -> int | None:
+@dataclass(frozen=True, slots=True)
+class _ChapterIndex:
+    """Precomputed chapter mapping and article keys for inline link checks."""
+
+    by_part: dict[int, tuple[str, str]]
+    article_keys: frozenset[tuple[str, str]]
+
+
+def _link_chapter_part(link: Link, chapter_index: _ChapterIndex) -> int | None:
     """Return the included chapter number this link addresses, if any.
 
-    The link text must read "Часть N" and the href must point to the exact
-    Habr article registered as chapter N. Other links (mirrors, foreign
-    blogs, external sites) are never localized, so no dangling anchors.
+    Checks run in this order: the href must parse as a Habr article URL, the
+    referenced article must belong to the included chapters (O(1) membership
+    in the precomputed article-key set), the link text must read "Часть N",
+    and chapter N must be registered as that exact article. Other links
+    (mirrors, foreign blogs, external sites) are never localized, so no
+    dangling anchors.
     """
     ref = _parse_habr_article_url(link.href)
     if ref is None:
         return None
     article_key = _article_key(ref.blog, ref.article_id)
-    if article_key not in chapter_keys.values():
+    if article_key not in chapter_index.article_keys:
         return None
     label = _parse_part_label(_inline_plain_text(link.children))
     if label is None:
         return None
     part = label[0]
-    key = chapter_keys.get(part)
+    key = chapter_index.by_part.get(part)
     if key is None:
         return None
     if key != article_key:
@@ -1523,12 +1554,12 @@ def _link_chapter_part(
 
 
 def _localize_nav_inlines(
-    nodes: list[Inline], chapter_keys: dict[int, tuple[str, str]]
+    nodes: list[Inline], chapter_index: _ChapterIndex
 ) -> list[Inline]:
     localized: list[Inline] = []
     for node in nodes:
         if isinstance(node, Link):
-            part = _link_chapter_part(node, chapter_keys)
+            part = _link_chapter_part(node, chapter_index)
             if part is not None:
                 localized.append(replace(node, href=f"#{_chapter_anchor(part)}"))
                 continue
@@ -1536,7 +1567,7 @@ def _localize_nav_inlines(
             localized.append(
                 replace(
                     node,
-                    children=_localize_nav_inlines(node.children, chapter_keys),
+                    children=_localize_nav_inlines(node.children, chapter_index),
                 )
             )
         else:
@@ -1545,14 +1576,14 @@ def _localize_nav_inlines(
 
 
 def _localize_navigation_list(
-    block: ListBlock, chapter_keys: dict[int, tuple[str, str]]
+    block: ListBlock, chapter_index: _ChapterIndex
 ) -> ListBlock:
     return replace(
         block,
         items=[
             replace(
                 item,
-                inlines=_localize_nav_inlines(item.inlines, chapter_keys),
+                inlines=_localize_nav_inlines(item.inlines, chapter_index),
             )
             for item in block.items
         ],
@@ -1569,20 +1600,20 @@ _REMOVED_LINK = _RemovedLink()
 
 
 def _remove_chapter_links(
-    nodes: list[Inline], chapter_keys: dict[int, tuple[str, str]]
+    nodes: list[Inline], chapter_index: _ChapterIndex
 ) -> list[Inline | _RemovedLink]:
     kept: list[Inline | _RemovedLink] = []
     for node in nodes:
         if (
             isinstance(node, Link)
-            and _link_chapter_part(node, chapter_keys) is not None
+            and _link_chapter_part(node, chapter_index) is not None
         ):
             kept.append(_REMOVED_LINK)
             continue
         if isinstance(node, _INLINE_WRAPPERS):
             node = replace(
                 node,
-                children=_remove_chapter_links(node.children, chapter_keys),
+                children=_remove_chapter_links(node.children, chapter_index),
             )
         kept.append(node)
     return kept
@@ -1638,13 +1669,18 @@ def _cleanup_orphan_punctuation(
     """Drop punctuation left dangling around removed chapter links.
 
     Only actual removed links are marked with ``_REMOVED_LINK``; empty
-    original wrappers are dropped without becoming markers. Runs of removed
-    links separated by commas/semicolons or whitespace collapse to a single
-    marker. Only text directly adjacent to a marker is touched: whitespace
-    before trailing punctuation is trimmed, a trailing comma/semicolon after
-    the removed links is dropped when only punctuation or a bracket follows,
-    and an empty matching bracket pair around the removed links is dropped.
-    Other text, including unmatched bracket combinations, stays intact.
+    original wrappers are dropped without becoming markers. Adjacent removed
+    links and runs separated by commas/semicolons or whitespace collapse to a
+    single marker. Only text directly adjacent to a marker is touched:
+    whitespace before trailing punctuation is trimmed, a trailing
+    comma/semicolon after the removed links is dropped when only punctuation
+    or a bracket follows, and an empty matching bracket pair around the
+    removed links is dropped. When an opener directly precedes the removed
+    links and a separator plus surviving text follows, the separator is
+    dropped; the opener is kept only if its matching closer remains in the
+    surviving text, otherwise the opener is dropped so no unbalanced bracket
+    remains. Other text, including unmatched bracket combinations, stays
+    intact.
     """
     resolved: list[Inline | _RemovedLink] = []
     for node in nodes:
@@ -1668,13 +1704,19 @@ def _cleanup_orphan_punctuation(
             collapsed.append(node)
             index += 1
             continue
-        while (
-            index + 2 < len(resolved)
-            and isinstance(resolved[index + 1], Text)
-            and _is_removed_link_separator(resolved[index + 1].text)
-            and resolved[index + 2] is _REMOVED_LINK
-        ):
-            index += 2
+        while index + 1 < len(resolved):
+            if resolved[index + 1] is _REMOVED_LINK:
+                index += 1
+                continue
+            if (
+                index + 2 < len(resolved)
+                and isinstance(resolved[index + 1], Text)
+                and _is_removed_link_separator(resolved[index + 1].text)
+                and resolved[index + 2] is _REMOVED_LINK
+            ):
+                index += 2
+                continue
+            break
         collapsed.append(_REMOVED_LINK)
         index += 1
     resolved = collapsed
@@ -1720,11 +1762,15 @@ def _cleanup_orphan_punctuation(
         ):
             tail = _lstrip_link_ws(next_text[1:])
             if tail and not _is_orphan_link_tail(tail):
-                opener_text = prev_text[:-1]
-                if opener_text and not opener_text[-1].isspace():
-                    opener_text += " "
-                prev_text = opener_text
-                next_text = tail
+                closer = _ORPHAN_BRACKET_PAIRS[prev_text[-1]]
+                if tail.count(closer) - tail.count(prev_text[-1]) >= 1:
+                    next_text = tail
+                else:
+                    opener_text = prev_text[:-1]
+                    if opener_text and not opener_text[-1].isspace():
+                        opener_text += " "
+                    prev_text = opener_text
+                    next_text = tail
                 changed = True
         elif (
             prev_text
@@ -1752,7 +1798,7 @@ def _cleanup_orphan_punctuation(
 
 
 def _strip_navigation_list(
-    block: ListBlock, chapter_keys: dict[int, tuple[str, str]]
+    block: ListBlock, chapter_index: _ChapterIndex
 ) -> ListBlock | None:
     """Drop chapter links from a repeated navigation list.
 
@@ -1763,12 +1809,12 @@ def _strip_navigation_list(
     for item in block.items:
         inlines = _normalize_inlines(
             _cleanup_orphan_punctuation(
-                _remove_chapter_links(item.inlines, chapter_keys)
+                _remove_chapter_links(item.inlines, chapter_index)
             )
         )
         children: list[ListBlock] = []
         for child in item.children:
-            stripped_child = _strip_navigation_list(child, chapter_keys)
+            stripped_child = _strip_navigation_list(child, chapter_index)
             if stripped_child is not None:
                 children.append(stripped_child)
         if _has_inline_content(inlines) or children:
@@ -1778,7 +1824,7 @@ def _strip_navigation_list(
 
 def _is_parts_navigation_list(
     block: Block,
-    chapter_keys: dict[int, tuple[str, str]],
+    chapter_index: _ChapterIndex,
     *,
     captioned: bool = False,
 ) -> bool:
@@ -1794,7 +1840,7 @@ def _is_parts_navigation_list(
     chapter_items = 0
     for item in block.items:
         if any(
-            _link_chapter_part(link, chapter_keys) is not None
+            _link_chapter_part(link, chapter_index) is not None
             for link in _iter_inline_links(item.inlines)
         ):
             chapter_items += 1
@@ -1815,13 +1861,13 @@ def _clean_chapter_blocks(
     blocks: list[Block],
     *,
     part: int,
-    chapter_keys: dict[int, tuple[str, str]],
+    chapter_index: _ChapterIndex,
 ) -> list[Block]:
     caption_flags = [_is_other_parts_caption(block) for block in blocks]
     nav_flags = [
         _is_parts_navigation_list(
             block,
-            chapter_keys,
+            chapter_index,
             captioned=index > 0 and caption_flags[index - 1],
         )
         for index, block in enumerate(blocks)
@@ -1840,7 +1886,7 @@ def _clean_chapter_blocks(
             continue
         repeated_nav[index] = True
         if isinstance(block, ListBlock):
-            stripped_nav[index] = _strip_navigation_list(block, chapter_keys)
+            stripped_nav[index] = _strip_navigation_list(block, chapter_index)
 
     cleaned: list[Block] = []
     for index, block in enumerate(blocks):
@@ -1852,7 +1898,7 @@ def _clean_chapter_blocks(
                     cleaned.append(replacement)
                 continue
             if isinstance(block, ListBlock):
-                block = _localize_navigation_list(block, chapter_keys)
+                block = _localize_navigation_list(block, chapter_index)
             cleaned.append(block)
             continue
         if (
@@ -2031,12 +2077,16 @@ def _build_book(
         if len(inferred) == 1:
             chapter_keys[source_part] = next(iter(inferred))
     chapters: list[Article] = []
+    chapter_index = _ChapterIndex(
+        by_part=dict(chapter_keys),
+        article_keys=frozenset(chapter_keys.values()),
+    )
     for part in parts:
         chapter = articles_by_part[part]
         cleaned_blocks = _clean_chapter_blocks(
             chapter.blocks,
             part=part,
-            chapter_keys=chapter_keys,
+            chapter_index=chapter_index,
         )
         chapters.append(replace(chapter, blocks=cleaned_blocks))
 
@@ -2787,13 +2837,21 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
             else:
                 intro_blocks.append(block)
 
+        date_text = ""
+        if chapter.published is not None:
+            date_text = chapter.published_text or _russian_date_text(chapter.published)
+
         if not heading_groups:
+            if date_text:
+                etree.SubElement(section, _qn("p")).text = date_text
             for block in chapter.blocks:
                 _render_block(section, block)
             continue
 
-        if intro_blocks:
+        if intro_blocks or date_text:
             intro_section = etree.SubElement(section, _qn("section"))
+            if date_text:
+                etree.SubElement(intro_section, _qn("p")).text = date_text
             for block in intro_blocks:
                 _render_block(intro_section, block)
         for heading, blocks in heading_groups:

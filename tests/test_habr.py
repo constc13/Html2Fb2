@@ -12,10 +12,15 @@ from lxml import etree
 from html2fb2.convert import (
     FB2_NS,
     XLINK_NS,
+    Article,
+    Book,
     ExtractionError,
     FetchError,
+    Paragraph,
+    Text,
     extract_article,
     html_to_fb2,
+    render_book_fb2,
     render_fb2,
     save_fb2,
 )
@@ -52,34 +57,28 @@ def load_fixture(name: str) -> str:
 
 def insert_after_nav_list(html: str, snippet: str) -> str:
     """Insert *snippet* right after the parts table of contents."""
-    tokens = list(re.finditer(r"<(/?)ul\b[^>]*>", html, flags=re.IGNORECASE))
-    index = 0
-    while index < len(tokens):
-        start = tokens[index]
-        if start.group(1):
-            index += 1
+    tokens = list(
+        re.finditer(
+            r"<(?P<close>/?)ul\b(?:[^<>\"']|\"[^\"]*\"|'[^']*')*>",
+            html,
+            flags=re.IGNORECASE,
+        )
+    )
+    open_tokens: list[re.Match[str]] = []
+    for token in tokens:
+        if not token.group(1):
+            open_tokens.append(token)
             continue
-        depth = 0
-        end: int | None = None
-        for cursor in range(index, len(tokens)):
-            token = tokens[cursor]
-            if token.group(1):
-                depth -= 1
-                if depth == 0:
-                    end = token.end()
-                    index = cursor + 1
-                    break
-            else:
-                depth += 1
-        if end is None:
-            break
-        block = html[start.start() : end]
+        if not open_tokens:
+            continue
+        start = open_tokens.pop()
+        block = html[start.start() : token.end()]
         if all(
             f"/blog/{article_id}/" in block
             or f"/articles/{article_id}/" in block
             for article_id in PART_FILES
         ):
-            return f"{html[:end]}\n{snippet}{html[end:]}"
+            return f"{html[: token.end()]}\n{snippet}{html[token.end() :]}"
     raise AssertionError("parts navigation list not found in fixture")
 
 
@@ -108,6 +107,36 @@ def test_insert_after_nav_list_handles_class_and_nested_lists() -> None:
         1,
     )
     assert insert_after_nav_list(nested, snippet) == nested_expected
+
+
+def test_insert_after_nav_list_handles_quoted_gt_and_unclosed_earlier_list() -> None:
+    html = load_fixture("habr_part1.html")
+    snippet = "<p>Вставленный после оглавления фрагмент</p>"
+
+    quoted = html.replace(
+        "          <ul>\n",
+        '          <ul data-note="1 > 0" data-template="</ul>">\n',
+        1,
+    )
+    quoted_expected = quoted.replace(
+        "          </ul><br/>\n",
+        f"          </ul>\n{snippet}<br/>\n",
+        1,
+    )
+    assert insert_after_nav_list(quoted, snippet) == quoted_expected
+
+    unclosed = html.replace(
+        '      <div class="article-formatted-body article-formatted-body_version-1">',
+        '      <div class="article-formatted-body article-formatted-body_version-1">\n'
+        "          <ul><li>Незакрытый список",
+        1,
+    )
+    unclosed_expected = unclosed.replace(
+        "          </ul><br/>\n",
+        f"          </ul>\n{snippet}<br/>\n",
+        1,
+    )
+    assert insert_after_nav_list(unclosed, snippet) == unclosed_expected
 
 
 def parse_fb2(xml: str) -> etree._Element:
@@ -332,6 +361,11 @@ def test_habr_book_conversion_order_metadata_nested_sections_and_xsd(
     assert [section_title(section) for section in sections] == PART_TITLES
 
     chapter1, chapter2, chapter3 = sections
+    expected_dates = ("29 мая 2021", "30 мая 2021", "2 июня 2021")
+    for chapter, expected_date in zip(sections, expected_dates):
+        date_paragraphs = chapter.xpath("./fb:section[1]/fb:p[1]", namespaces=NS)
+        assert len(date_paragraphs) == 1
+        assert normalize_text("".join(date_paragraphs[0].itertext())) == expected_date
     nested1 = chapter1.xpath("./fb:section", namespaces=NS)
     assert [
         normalize_text("".join(part.xpath("./fb:title//text()", namespaces=NS)))
@@ -389,9 +423,6 @@ def test_habr_book_conversion_order_metadata_nested_sections_and_xsd(
         "Хабы:",
         "Теги:",
         "Комментарии",
-        "29 мая 2021",
-        "30 мая 2021",
-        "2 июня 2021",
         "sourcecraft.dev",
     ):
         assert forbidden not in body_text
@@ -587,10 +618,11 @@ def test_habr_book_rejects_gap_in_parts() -> None:
     assert CANONICAL3_URL not in records
 
 
-def test_habr_book_rejects_excessive_part_number() -> None:
+@pytest.mark.parametrize("excessive", ["1001", "1000000000"])
+def test_habr_book_rejects_excessive_part_number(excessive: str) -> None:
     part1_html = load_fixture("habr_part1.html").replace(
         "Часть 3. Сужение типов</a>",
-        "Часть 1000000000. Сужение типов</a>",
+        f"Часть {excessive}. Сужение типов</a>",
         1,
     )
     with pytest.raises(ExtractionError, match="Слишком большой номер части"):
@@ -598,7 +630,7 @@ def test_habr_book_rejects_excessive_part_number() -> None:
 
     part1_title_html = load_fixture("habr_part1.html").replace(
         "<span>Карманная книга по TypeScript. Часть 1. Основы</span>",
-        "<span>Карманная книга по TypeScript. Часть 1000000000. Основы</span>",
+        f"<span>Карманная книга по TypeScript. Часть {excessive}. Основы</span>",
         1,
     )
     records: list[str] = []
@@ -709,39 +741,6 @@ def test_habr_book_keeps_foreign_habr_link_outside_chapters_external() -> None:
     chapter2_hrefs = sections[1].xpath(".//fb:a/@xlink:href", namespaces=NS)
     assert "https://habr.com/ru/companies/other/articles/999998/" in chapter2_hrefs
     assert not any(href.startswith("#part-") for href in chapter2_hrefs)
-
-
-def test_habr_part_limit_still_applies_to_confirmed_series_and_title() -> None:
-    part1_html = load_fixture("habr_part1.html").replace(
-        "Часть 2. Типы на каждый день</a>",
-        "Часть 1001. Типы на каждый день</a>",
-        1,
-    )
-    with pytest.raises(ExtractionError, match="Слишком большой номер части"):
-        extract_article(part1_html, PART1_URL)
-
-    title_html = load_fixture("habr_part1.html").replace(
-        "<span>Карманная книга по TypeScript. Часть 1. Основы</span>",
-        "<span>Карманная книга по TypeScript. Часть 1001. Основы</span>",
-        1,
-    )
-    records: list[str] = []
-    with make_client(
-        make_habr_handler(records, overrides={"700001": title_html})
-    ) as client:
-        with pytest.raises(ExtractionError, match="Слишком большой номер части"):
-            html_to_fb2(PART1_URL, client=client)
-    assert not any("700002" in url or "700003" in url for url in records)
-
-
-def test_habr_rejects_excessive_part_number_in_habr_link() -> None:
-    part1_html = load_fixture("habr_part1.html").replace(
-        "Часть 3. Сужение типов</a>",
-        "Часть 1001. Сужение типов</a>",
-        1,
-    )
-    with pytest.raises(ExtractionError, match="Слишком большой номер части"):
-        extract_article(part1_html, PART1_URL)
 
 
 def test_habr_book_rejects_conflicting_part_links() -> None:
@@ -1297,6 +1296,84 @@ def test_habr_repeated_nav_list_cleans_sequential_chapter_links() -> None:
     for artifact in ("Списки (", "(,", ", .", ",.", "()", "До ,", "До ."):
         assert artifact not in chapter3_text
     assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_habr_repeated_nav_list_handles_adjacent_links_and_balanced_brackets() -> None:
+    # Смежные удалённые ссылки без разделителя схлопываются, а скобка,
+    # обрамляющая удалённую ссылку с выжившим словом, сохраняет баланс.
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">Часть 2. Типы на каждый день</a></li>\n',
+        "            <li>Смежные ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>"
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>, B)</li>\n"
+        "            <li>Соседние ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, B)</li>\n"
+        "            <li>Без скобки ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>"
+        '<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a>, C</li>\n"
+        "            <li>Вложенные ("
+        '<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a>, B (C)</li>\n",
+        1,
+    )
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700003": part3_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    chapter3_text = normalize_text("".join(top_sections(root)[2].itertext()))
+    assert "Смежные (B)" in chapter3_text
+    assert "Соседние (B)" in chapter3_text
+    assert "Без скобки C" in chapter3_text
+    assert "Вложенные B (C)" in chapter3_text
+    for artifact in (
+        "Смежные (, B",
+        "Соседние (, B",
+        "Смежные B)",
+        "Соседние B)",
+        "Без скобки (",
+        "Вложенные (",
+        "(,",
+    ):
+        assert artifact not in chapter3_text
+    assert "Уникальный текст третьей части." in chapter3_text
+
+
+def test_render_book_fb2_chapter_without_headings_starts_with_date() -> None:
+    chapter = Article(
+        title="Глава без заголовков",
+        author="Автор",
+        published=date(2021, 5, 29),
+        published_text="",
+        lang="ru",
+        genre="",
+        source_url=PART2_URL,
+        annotation=None,
+        blocks=[Paragraph(inlines=[Text("Текст главы")])],
+    )
+    book = Book(
+        title="Книга",
+        authors=["Автор"],
+        lang="ru",
+        genre="",
+        source_url=PART1_URL,
+        chapters=[chapter],
+    )
+    xml = render_book_fb2(book, document_date=date(2026, 1, 2))
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    section = top_sections(root)[0]
+    paragraphs = section.xpath("./fb:p", namespaces=NS)
+    assert paragraphs
+    assert normalize_text("".join(paragraphs[0].itertext())) == "29 мая 2021"
+    assert normalize_text("".join(paragraphs[1].itertext())) == "Текст главы"
 
 
 def test_habr_repeated_nav_list_cleans_whitespace_around_removed_links() -> None:
