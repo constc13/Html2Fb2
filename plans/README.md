@@ -33,3 +33,4 @@
 | 0017 | [Устранение follow-up'ов 0016: redirect'ы, README discovery, таблицы](0017-source-expansion-followups.md) | done |
 | 0018 | [Декомпозиция convert.py и дедуп fetch-циклов](0018-convert-decomposition.md) | done |
 | 0019 | [Внутренние ссылки оглавления GitHub README в FB2](0019-github-readme-toc.md) | in-progress |
+| 0020 | [Корректное отображение code blocks и таблиц в FB2](0020-fb2-codeblock-layout.md) | in-progress |
