@@ -1,8 +1,8 @@
 # HANDOFF — Html2Fb2
 
 - **Дата:** 2026-12-24
-- **Ветка:** `main`
-- **Последний коммит:** доставка 0018 (этот коммит, см. `git log -1`)
+- **Ветка:** `main` (handoff доставлен отдельной веткой `docs/handoff-0019-0020`)
+- **Последний коммит:** см. `git log -1` (закрытие планов 0019/0020, PR #18/#19)
 - **Рабочее дерево:** чистое
 - **Пуш:** выполнен; `main` синхронизирован с `origin/main`
 
@@ -24,7 +24,10 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
 README discovery через GitHub API, табличные изображения без бинарников)
 реализован и проверен этим коммитом; `0018` (декомпозиция `convert.py`
 на модули и дедуп fetch-циклов, поведение побайтно прежнее) реализован и
-проверен этим коммитом; 0010–0017 отмечены `done`.
+проверен этим коммитом; `0019` (внутренние ссылки оглавления GitHub README
+в FB2) и `0020` (отображение code blocks и таблиц в FB2, схема 4 картинкой)
+реализованы и слиты PR #17 (`1a26378`), закрыты `done` в PR #18/#19;
+0010–0020 отмечены `done`.
 
 Итоговое поведение сборщика Habr-серий (`src/html2fb2/convert.py`):
 
@@ -94,6 +97,31 @@ README discovery через GitHub API, табличные изображени�
   ASCII-таблице, `<binary>` не создаётся); тот же URL вне таблицы встраивается
   как раньше.
 
+Уточнения планов 0019/0020 (PR #17, `1a26378`):
+
+- **Якоря GitHub README.** Локальный slugger в `markdown.py` строит
+  GitHub-compatible slugs (Unicode, пунктуация, повторы `-1`/`-2`); ID секций
+  получают префикс документа (`gh-…` для `README.md`), чтобы начинающиеся с
+  цифры slug'ы были допустимыми `xs:ID`. `crawl.py::_resolve_markdown_href`
+  сохраняет только same-document фрагменты, реально совпавшие с заголовками;
+  неизвестные фрагменты остаются текстом. Anchor/уровень заголовка проходят
+  через `html_blocks.py`/`model.py`; h3+ становятся вложенными `<section id>`
+  только если являются целью перехода; Habr/generic HTML не менялись.
+- **Code blocks и таблицы.** Оба типа выводятся плотным
+  `<poem><stanza><v><code>…</code></v></stanza></poem>` (пустая строка
+  code block закрывает stanza) без межабзацных отступов; таблицы получили
+  Unicode box-drawing рамку `┌─┬─┐`/`│`/`├─┼─┤`/`└─┴─┘` с сохранением
+  `rowspan`/`colspan`, переносов и бюджета `TABLE_MAX_WIDTH`. Ведущие пробелы
+  строк code block заменяются на видимый заполнитель `U+00B7`: FBReader
+  обрезает и обычные пробелы, и NBSP в начале строки.
+- **Схема 4 картинкой.** «Схема 4. Как падает надёжность прогона» заменена
+  встроенной PNG `src/html2fb2/assets/schema4-run-reliability.png`:
+  `render.py::_apply_block_overrides` распознаёт этот code block по содержимому
+  (заголовок, четыре группы `p = …`, 17 непустых строк) и подставляет `Image`
+  с `data`/`content_type`, не завися от `--images`. Причина — FBReader
+  схлопывает серии внутренних пробелов, из-за чего столбцы текстовой
+  псевдографики разъезжаются. Остальные code blocks сохраняют poem-вывод.
+
 ## Ключевые файлы
 
 - `src/html2fb2/convert.py` — фасад и пайплайн (~465 строк): `save_fb2`,
@@ -110,18 +138,21 @@ README discovery через GitHub API, табличные изображени�
 - `src/html2fb2/cli.py` — флаги `--crawl`, `--images`, `--image-host`.
 - `tests/test_habr.py` — 47 тестов по Habr-сценарию (офлайн, `MockTransport`).
 - `tests/test_github_adapter.py`, `test_habr_crawl.py`, `test_images.py`,
-  `test_cli_expansion.py` — 61 тест расширения источников и follow-up'ов
-  0016/0017/0018 (офлайн).
+  `test_cli_expansion.py` — тесты расширения источников, follow-up'ов
+  0016/0017/0018, якорей 0019 и рендера 0020 (офлайн).
 - `tests/fixtures/habr_part1.html`, `habr_part2.html`, `habr_part3.html`,
-  `habr_single.html` — локальные fixtures.
-- `plans/0004-review-remediations.md` … `plans/0018-convert-decomposition.md` —
-  планы 0004–0018 (0004–0017 со статусом `done` и разделами «Результат»;
-  0018 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
-  критерий про список частей уточнён.
+  `habr_single.html`, `github_readme.md`, `harness_schema4_diagram.txt` —
+  локальные fixtures.
+- `src/html2fb2/assets/schema4-run-reliability.png` — встроенная картинка
+  для схемы 4 (побайтово совпадает с образцом пользователя).
+- `plans/0004-review-remediations.md` … `plans/0020-fb2-codeblock-layout.md` —
+  планы 0004–0020 со статусом `done` и разделами «Результат»;
+  `plans/0003-karmannaya-kniga-typescript.md` — критерий про список частей
+  уточнён.
 
 ## Проверки
 
-- `uv run pytest -q` → `237 passed, 1 skipped` (полностью офлайн, Windows;
+- `uv run pytest -q` → `250 passed, 1 skipped` (полностью офлайн, Windows;
   полный suite на Linux не выполняется — `test_resolve_output_path_directory_with_trailing_separator`
   ждёт Windows-разделитель; CI-job `posix` поэтому запускает только
   `tests/test_fb_skill_scripts.py` → `14 passed`)
@@ -142,6 +173,15 @@ README discovery через GitHub API, табличные изображени�
   проба база↔HEAD по 21 сетевому сценарию (`MockTransport`) — все совпали;
   suite зелёный на HEAD и на промежуточных коммитах (`refactor:` шаг за
   шагом); живой прогон одиночной статьи → `VALID`.
+- Проверки планов 0019/0020: CI `tests` + `posix` зелёные (PR #17), `uv lock
+  --check` и `git diff --check` чистые; пересобранная книга
+  `Out/Harness Engenerring - полный курс на русском -Github-justxor.fb2`
+  проходит `validate_fb2.py` → `VALID`, содержит 55 внутренних
+  `xlink:href="#…"` на 59 `<section id>` без dangling refs, 1 `<image>` для
+  схемы 4 с `<binary>` побайтово равным asset (текстовой poem-версии нет).
+  Визуально в FBReader проверено текстовое отображение; после замены схемы 4
+  на PNG проверка выполнена структурно и побайтово (отдельного скриншота
+  картинки в ридере нет).
 - `uv run html2fb2 "In\Карманная книга по TypeScript.url"` → файл собран;
   `validate_fb2.py` → `VALID`
 - Независимый аудит FB2: 8 верхних секций `part-1`…`part-8`; ровно 8
@@ -217,7 +257,12 @@ README discovery через GitHub API, табличные изображени�
   `RuntimeError` (внутренние инварианты); в регресс-тесте декодирования
   можно закрепить `match="Некорректный URL"`.
 - Поддержка прочих сайтов, произвольных GitHub-страниц (не корень репо),
-  авторизованного контента и видео — вне объёма планов 0003–0018.
+  авторизованного контента и видео — вне объёма планов 0003–0020.
+- Замена схемы 4 идёт по сигнатуре текста code block (заголовок, четыре
+  группы `p = …`, 17 непустых строк): при заметном изменении диаграммы в
+  исходном README замена перестанет срабатывать и блок вернётся к poem-выводу
+  (потребуется обновить asset/сигнатуру). Ведущий `U+00B7` в других code
+  blocks виден как отдельный символ в читалках, не схлопывающих пробелы.
 
 ## Как продолжить
 
