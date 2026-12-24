@@ -31,7 +31,7 @@ def test_cli_url_file_writes_to_default_out(
         calls.append(target)
         return FIXTURE_HTML
 
-    monkeypatch.setattr("html2fb2.convert.fetch_html", fake_fetch)
+    monkeypatch.setattr("html2fb2.fetch.fetch_html", fake_fetch)
 
     assert main([str(url_file)]) == 0
 
@@ -62,7 +62,7 @@ def test_cli_direct_url_with_explicit_output(
         calls.append(target)
         return FIXTURE_HTML
 
-    monkeypatch.setattr("html2fb2.convert.fetch_html", fake_fetch)
+    monkeypatch.setattr("html2fb2.fetch.fetch_html", fake_fetch)
     output = tmp_path / "custom" / "article.fb2"
 
     assert main([url, "-o", str(output)]) == 0
@@ -83,7 +83,7 @@ def test_cli_direct_url_default_filename(
     def fake_fetch(target: str, *, timeout: float = 30.0, client=None) -> str:
         return FIXTURE_HTML
 
-    monkeypatch.setattr("html2fb2.convert.fetch_html", fake_fetch)
+    monkeypatch.setattr("html2fb2.fetch.fetch_html", fake_fetch)
 
     assert main(["https://pytex.school/blog/agent-ready-repository?utm_source=test"]) == 0
 
@@ -209,7 +209,7 @@ def test_cli_fetch_error_message_and_no_output(
     def fake_fetch(target: str, *, timeout: float = 30.0, client=None) -> str:
         raise FetchError(f"Не удалось загрузить {target}: сервер вернул HTTP 500")
 
-    monkeypatch.setattr("html2fb2.convert.fetch_html", fake_fetch)
+    monkeypatch.setattr("html2fb2.fetch.fetch_html", fake_fetch)
 
     assert main([str(url_file)]) == 1
 
@@ -230,7 +230,7 @@ def test_cli_extraction_error_message_and_no_output(
     def fake_fetch(target: str, *, timeout: float = 30.0, client=None) -> str:
         return "<html><body><nav>Меню</nav><footer>Подвал</footer></body></html>"
 
-    monkeypatch.setattr("html2fb2.convert.fetch_html", fake_fetch)
+    monkeypatch.setattr("html2fb2.fetch.fetch_html", fake_fetch)
 
     assert main([str(url_file), "-o", str(output)]) == 1
 
