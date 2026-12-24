@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import posixpath
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -30,7 +30,11 @@ from html2fb2.fetch import (
     _use_client,
 )
 from html2fb2.images import _process_images
-from html2fb2.markdown import _markdown_to_html
+from html2fb2.markdown import (
+    _analyze_markdown,
+    _markdown_to_html,
+    _md_fragment_key,
+)
 from html2fb2.model import (
     Article,
     Block,
@@ -169,10 +173,17 @@ def _resolve_markdown_href(
     *,
     doc: _GitHubDoc,
     warnings: list[str],
+    anchors: Mapping[str, str] | None = None,
 ) -> str | None:
     value = href.strip()
-    if not value or value.startswith("#"):
+    if not value:
         return None
+    if value.startswith("#"):
+        if kind != "link" or not anchors:
+            return None
+        fragment = _md_fragment_key(value)
+        anchor = anchors.get(fragment) if fragment is not None else None
+        return f"#{anchor}" if anchor else None
     lower = value.lower()
     if lower.startswith(("javascript:", "data:", "vbscript:")):
         return None
@@ -294,14 +305,23 @@ def _github_article(
         posixpath.splitext(posixpath.basename(doc.path))[0] or doc.path
     )
 
+    analysis = _analyze_markdown(markdown)
+
     def resolver(kind: str, href: str) -> str | None:
-        return _resolve_markdown_href(kind, href, doc=doc, warnings=warnings)
+        return _resolve_markdown_href(
+            kind,
+            href,
+            doc=doc,
+            warnings=warnings,
+            anchors=analysis.anchors,
+        )
 
     html, _title = _markdown_to_html(
         markdown,
         fallback_title=fallback_title,
         author=doc.repo.owner,
         resolver=resolver,
+        analysis=analysis,
     )
     return extract_article(html, source_url, include_images=include_images)
 

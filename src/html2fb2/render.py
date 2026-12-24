@@ -6,6 +6,7 @@ import base64
 import hashlib
 import unicodedata
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from datetime import date
 
 from lxml import etree
@@ -186,6 +187,85 @@ def _split_sections(blocks: list[Block]) -> list[tuple[str | None, list[Block]]]
     if content:
         sections.append((title, content))
     return sections
+
+
+def _has_section_anchors(blocks: Sequence[Block]) -> bool:
+    return any(
+        isinstance(block, SectionHeading) and block.anchor is not None
+        for block in blocks
+    )
+
+
+def _split_anchored_sections(
+    blocks: list[Block],
+) -> list[tuple[SectionHeading | None, list[Block]]]:
+    sections: list[tuple[SectionHeading | None, list[Block]]] = []
+    heading: SectionHeading | None = None
+    content: list[Block] = []
+    for block in blocks:
+        if isinstance(block, SectionHeading) and block.level <= 2:
+            if heading is not None or content:
+                sections.append((heading, content))
+            heading = block
+            content = []
+        else:
+            content.append(block)
+    if heading is not None or content:
+        sections.append((heading, content))
+    return sections
+
+
+@dataclass(slots=True)
+class _SectionNode:
+    heading: SectionHeading | None
+    level: int
+    intro: list[Block] = field(default_factory=list)
+    children: list["_SectionNode"] = field(default_factory=list)
+
+
+def _build_anchored_node(
+    blocks: Sequence[Block],
+    *,
+    heading: SectionHeading | None,
+    level: int,
+) -> _SectionNode:
+    root = _SectionNode(heading=heading, level=level)
+    stack = [root]
+    for block in blocks:
+        if isinstance(block, SectionHeading) and block.level > level:
+            node = _SectionNode(heading=block, level=block.level)
+            while len(stack) > 1 and stack[-1].level >= block.level:
+                stack.pop()
+            stack[-1].children.append(node)
+            stack.append(node)
+        else:
+            stack[-1].intro.append(block)
+    return root
+
+
+def _render_node_section(parent: etree._Element, node: _SectionNode) -> None:
+    section = etree.SubElement(parent, _qn("section"))
+    if node.heading is not None and node.heading.anchor:
+        section.set("id", node.heading.anchor)
+    if node.heading is not None:
+        title = etree.SubElement(section, _qn("title"))
+        etree.SubElement(title, _qn("p")).text = node.heading.text
+    _render_node_content(section, node)
+
+
+def _render_node_content(section: etree._Element, node: _SectionNode) -> None:
+    if node.children:
+        if node.intro:
+            intro_section = etree.SubElement(section, _qn("section"))
+            for block in node.intro:
+                _render_block(intro_section, block)
+        for child in node.children:
+            _render_node_section(section, child)
+        return
+    for block in node.intro:
+        _render_block(section, block)
+    if not node.intro and node.heading is not None:
+        etree.SubElement(section, _qn("p"))
 
 
 def _render_list(parent: etree._Element, block: ListBlock, depth: int) -> None:
@@ -530,13 +610,19 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     body = etree.SubElement(root, _qn("body"))
     body_title = etree.SubElement(body, _qn("title"))
     etree.SubElement(body_title, _qn("p")).text = article.title
-    for section_title, blocks in sections:
-        section = etree.SubElement(body, _qn("section"))
-        if section_title is not None:
-            title_element = etree.SubElement(section, _qn("title"))
-            etree.SubElement(title_element, _qn("p")).text = section_title
-        for block in blocks:
-            _render_block(section, block)
+    if _has_section_anchors(article.blocks):
+        for heading, blocks in _split_anchored_sections(article.blocks):
+            level = heading.level if heading is not None else 2
+            node = _build_anchored_node(blocks, heading=heading, level=level)
+            _render_node_section(body, node)
+    else:
+        for section_title, blocks in sections:
+            section = etree.SubElement(body, _qn("section"))
+            if section_title is not None:
+                title_element = etree.SubElement(section, _qn("title"))
+                etree.SubElement(title_element, _qn("p")).text = section_title
+            for block in blocks:
+                _render_block(section, block)
     _append_binaries(root, _collect_binaries([article.blocks]))
 
     return _serialize_fb2(root)
@@ -592,6 +678,17 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
         date_text = ""
         if chapter.published is not None:
             date_text = chapter.published_text or _russian_date_text(chapter.published)
+
+        if _has_section_anchors(chapter.blocks):
+            anchored_blocks: list[Block] = []
+            if date_text:
+                anchored_blocks.append(Paragraph([Text(date_text)]))
+            anchored_blocks.extend(chapter.blocks)
+            anchored_node = _build_anchored_node(
+                anchored_blocks, heading=None, level=1
+            )
+            _render_node_content(section, anchored_node)
+            continue
 
         if not heading_groups:
             if date_text:

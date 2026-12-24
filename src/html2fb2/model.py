@@ -73,6 +73,8 @@ class Subtitle:
 @dataclass(slots=True)
 class SectionHeading:
     text: str
+    anchor: str | None = None
+    level: int = 2
 
 
 @dataclass(slots=True)

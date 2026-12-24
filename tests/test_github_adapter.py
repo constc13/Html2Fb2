@@ -154,7 +154,12 @@ def test_github_readme_structures_links_and_mermaid() -> None:
     assert "https://example.org/external" in hrefs
     assert "https://github.com/justxor/Harness_ru/blob/main/app.py" in hrefs
     assert not any("escape.md" in href for href in hrefs)
-    assert not any(href.startswith("#") for href in hrefs)
+    section_ids = set(
+        root.xpath(".//fb:body//fb:section/@id", namespaces=NS)
+    )
+    internal_hrefs = [href for href in hrefs if href.startswith("#")]
+    assert "#gh-section-two" in internal_hrefs
+    assert all(href[1:] in section_ids for href in internal_hrefs)
     assert "За пределы" in body_text
     # Mermaid is preserved as a code block, never executed.
     code_blocks = root.xpath(".//fb:p/fb:code/text()", namespaces=NS)
@@ -164,6 +169,76 @@ def test_github_readme_structures_links_and_mermaid() -> None:
     assert root.xpath(".//fb:image", namespaces=NS) == []
     assert records == [f"{RAW}/README.md"]
     assert any("за пределы репозитория" in warning for warning in result.warnings)
+
+
+def test_github_readme_toc_anchors_resolve_to_unique_sections() -> None:
+    records: list[str] = []
+    with make_client(github_handler(records, {})) as client:
+        result = convert_source(REPO_URL, client=client)
+    validate_against_xsd(result.xml)
+    root = parse_fb2(result.xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    body_text = normalize_text("".join(body.itertext()))
+    for expected in (
+        "Проверка ссылок: кириллица и пробелы",
+        "40 приёмов",
+        "Повторяющийся заголовок",
+        "Это не Harness.io",
+        "Глубокий заголовок",
+        "неизвестный",
+        "пустой",
+    ):
+        assert expected.casefold() in body_text.casefold()
+
+    hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
+    internal_targets = [
+        href[1:] for href in hrefs if href.startswith("#")
+    ]
+    expected_targets = {
+        "gh-section-two",
+        "gh-проверка-ссылок-кириллица-и-пробелы",
+        "gh-40-приёмов",
+        "gh-повторяющийся-заголовок",
+        "gh-повторяющийся-заголовок-1",
+        "gh-это-не-harnessio",
+        "gh-глубокий-заголовок",
+    }
+    assert set(internal_targets) == expected_targets
+
+    sections = body.xpath(".//fb:section[@id]", namespaces=NS)
+    ids = [section.get("id") for section in sections]
+    assert len(ids) == len(set(ids))
+    for target in set(internal_targets):
+        assert ids.count(target) == 1
+
+    h2_section = body.xpath(
+        ".//fb:section[@id='gh-section-two']", namespaces=NS
+    )
+    assert len(h2_section) == 1
+    h3_section = h2_section[0].xpath(
+        "./fb:section[@id='gh-это-не-harnessio']", namespaces=NS
+    )
+    assert len(h3_section) == 1
+    assert normalize_text(
+        "".join(h3_section[0].xpath("./fb:title//text()", namespaces=NS))
+    ) == "Это не Harness.io"
+    assert not h3_section[0].xpath(".//fb:subtitle", namespaces=NS)
+    h4_section = h3_section[0].xpath(
+        "./fb:section[@id='gh-глубокий-заголовок']", namespaces=NS
+    )
+    assert len(h4_section) == 1
+    assert not h4_section[0].xpath(".//fb:subtitle", namespaces=NS)
+
+    # Unknown and malformed fragments stay plain text and never become links.
+    assert not any("нет-такого" in href for href in hrefs)
+    assert "#" not in hrefs
+    # External links are not turned into internal anchors.
+    assert "https://example.org/external" in hrefs
+    assert (
+        "https://github.com/justxor/Harness_ru/blob/main/docs/guide.md"
+        in hrefs
+    )
 
 
 def test_github_readme_crawl_bfs_documents_and_skips_code_external(

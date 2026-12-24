@@ -74,6 +74,16 @@ _SKIP_TAGS = {
 
 _SKIP_INLINE_TAGS = _SKIP_TAGS | {"head", "title", "link", "meta", "hr"}
 
+_ANCHOR_ATTR = "data-html2fb2-anchor"
+_INTERNAL_LINK_ATTR = "data-html2fb2-internal"
+
+
+def _heading_anchor(tag: Tag) -> str | None:
+    value = tag.get(_ANCHOR_ATTR)
+    if not isinstance(value, str) or not value:
+        return None
+    return value
+
 _BLOCK_TAGS = {
     "address",
     "article",
@@ -471,7 +481,13 @@ def _inline_from_tag(
     if name == "a":
         href = (tag.get("href") or "").strip()
         if allow_links and href:
-            resolved = _resolve_link(href, base_url)
+            if (
+                href.startswith("#")
+                and str(tag.get(_INTERNAL_LINK_ATTR) or "") == "1"
+            ):
+                resolved: str | None = href
+            else:
+                resolved = _resolve_link(href, base_url)
             if resolved:
                 children = _extract_inlines(
                     tag,
@@ -725,19 +741,38 @@ def _walk_blocks(
             continue
         if name == "h1":
             flush_inline()
-            if include_h1:
+            anchor = _heading_anchor(child)
+            if include_h1 or anchor:
                 heading = _element_text(child)
                 if heading:
-                    blocks.append(SectionHeading(heading))
+                    blocks.append(
+                        SectionHeading(heading, anchor=anchor, level=1)
+                    )
             continue
         if name == "h2":
             flush_inline()
             heading = _element_text(child)
             if heading:
-                blocks.append(SectionHeading(heading))
+                blocks.append(
+                    SectionHeading(
+                        heading, anchor=_heading_anchor(child), level=2
+                    )
+                )
             continue
         if name in ("h3", "h4", "h5", "h6"):
             flush_inline()
+            anchor = _heading_anchor(child)
+            if anchor:
+                heading = _element_text(child)
+                if heading:
+                    blocks.append(
+                        SectionHeading(
+                            heading,
+                            anchor=anchor,
+                            level=int(name[1]),
+                        )
+                    )
+                continue
             inlines = _normalize_inlines(
                 _extract_inlines(
                     child,
