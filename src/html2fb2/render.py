@@ -15,6 +15,7 @@ from html2fb2 import __version__, settings
 from html2fb2.errors import ConversionError
 from html2fb2.extract import _chapter_anchor
 from html2fb2.fetch import _display_url
+from html2fb2.images import _normalize_image_url
 from html2fb2.model import (
     Article,
     Block,
@@ -49,20 +50,6 @@ def _qn(tag: str) -> str:
     return f"{{{settings.FB2_NS}}}{tag}"
 
 
-def _normalize_image_url(url: str) -> str:
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return url
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    netloc = host
-    if parts.port is not None and not (
-        (scheme == "http" and parts.port == 80)
-        or (scheme == "https" and parts.port == 443)
-    ):
-        netloc = f"{host}:{parts.port}"
-    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
 
 def _image_binary_id(image: Image) -> str:
