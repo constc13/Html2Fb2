@@ -204,13 +204,13 @@ def _split_anchored_sections(
     content: list[Block] = []
     for block in blocks:
         if isinstance(block, SectionHeading) and block.level <= 2:
-            if heading is not None or content:
+            if content or (heading is not None and heading.anchor is not None):
                 sections.append((heading, content))
             heading = block
             content = []
         else:
             content.append(block)
-    if heading is not None or content:
+    if content or (heading is not None and heading.anchor is not None):
         sections.append((heading, content))
     return sections
 

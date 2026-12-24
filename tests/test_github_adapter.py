@@ -241,6 +241,56 @@ def test_github_readme_toc_anchors_resolve_to_unique_sections() -> None:
     )
 
 
+def test_github_readme_adjacent_headings_keep_only_anchored_empty_section() -> None:
+    readme = (
+        "# Adjacent headings\n\n"
+        "## Dropped empty\n\n"
+        "## Kept body\n\n"
+        "Текст с [целью](#target-empty).\n\n"
+        "## Target empty\n\n"
+        "## After target\n\n"
+        "Текст после цели.\n"
+    )
+    records: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == f"{RAW}/README.md":
+            return httpx.Response(
+                200,
+                text=readme,
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client)
+    validate_against_xsd(result.xml)
+    root = parse_fb2(result.xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    body_text = normalize_text("".join(body.itertext()))
+    assert "Dropped empty" not in body_text
+    assert "Kept body" in body_text
+    assert "After target" in body_text
+    assert "Текст с целью." in body_text
+    assert "Текст после цели." in body_text
+    target = body.xpath(
+        ".//fb:section[@id='gh-target-empty']", namespaces=NS
+    )
+    assert len(target) == 1
+    assert normalize_text(
+        "".join(target[0].xpath("./fb:title//text()", namespaces=NS))
+    ) == "Target empty"
+    hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert hrefs == ["#gh-target-empty"]
+    section_ids = root.xpath(".//fb:body//fb:section/@id", namespaces=NS)
+    assert section_ids == ["gh-target-empty"]
+    assert records == [f"{RAW}/README.md"]
+
+
 def test_github_readme_crawl_bfs_documents_and_skips_code_external(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
