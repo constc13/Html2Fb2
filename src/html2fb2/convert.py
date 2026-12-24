@@ -279,7 +279,8 @@ def resolve_output_path(
         return Path(out_dir) / default_name
     raw_output = str(output)
     output_path = Path(output)
-    if raw_output.endswith(("/", "\\")) or (output_path.exists() and output_path.is_dir()):
+    separators = ("/", "\\") if os.name == "nt" else ("/",)
+    if raw_output.endswith(separators) or (output_path.exists() and output_path.is_dir()):
         return output_path / default_name
     return output_path
 
@@ -302,13 +303,15 @@ def convert_source(
     source: str | Path,
     *,
     client: httpx.Client | None = None,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     crawl: bool = False,
     images: bool = False,
     image_hosts: Sequence[str] | None = None,
     warnings: list[str] | None = None,
 ) -> ConversionResult:
     """Convert *source* and return FB2 XML together with warnings."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     if warnings is None:
         warnings = []
     extra_image_hosts = _normalize_image_hosts(image_hosts)
@@ -390,7 +393,7 @@ def html_to_fb2(
     source: str | Path,
     *,
     client: httpx.Client | None = None,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     crawl: bool = False,
     images: bool = False,
     image_hosts: Sequence[str] | None = None,
@@ -402,6 +405,8 @@ def html_to_fb2(
     enables the bounded related-material crawl for Habr and the GitHub README
     adapter; ``images`` opts in to embedding extracted images.
     """
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     return convert_source(
         source,
         client=client,
@@ -417,7 +422,7 @@ def save_fb2(
     output: str | Path | None = None,
     *,
     client: httpx.Client | None = None,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     out_dir: str | Path = "Out",
     crawl: bool = False,
     images: bool = False,
@@ -425,6 +430,8 @@ def save_fb2(
     warnings: list[str] | None = None,
 ) -> Path:
     """Convert *source*, atomically save the FB2 file, and return its path."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     source_text = str(source).strip()
     output_path = resolve_output_path(source_text, output, out_dir=out_dir)
     result = convert_source(

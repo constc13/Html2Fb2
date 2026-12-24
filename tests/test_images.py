@@ -724,3 +724,28 @@ def test_markdown_nested_image_in_link_warns_and_preserves_alt(
     assert png_link.xpath(".//fb:image", namespaces=NS)
     assert any("docs/logo.svg" in warning for warning in result.warnings)
     assert any("неподдерживаемый тип image/svg+xml" in warning for warning in result.warnings)
+
+
+def test_image_hosts_read_site_sets_from_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2.images import _image_hosts_for_article
+
+    assert "raw.githubusercontent.com" in _image_hosts_for_article(
+        "https://github.com/o/r"
+    )
+    with monkeypatch.context() as m:
+        m.setattr(
+            settings,
+            "IMAGE_HOSTS_BY_SITE",
+            {
+                **settings.IMAGE_HOSTS_BY_SITE,
+                "github": frozenset({"github.com", "gh-cdn.example"}),
+            },
+        )
+        hosts = _image_hosts_for_article("https://github.com/o/r")
+        assert "gh-cdn.example" in hosts
+        assert "raw.githubusercontent.com" not in hosts
+    assert "raw.githubusercontent.com" in _image_hosts_for_article(
+        "https://github.com/o/r"
+    )

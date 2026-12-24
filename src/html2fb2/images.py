@@ -192,9 +192,9 @@ def _image_hosts_for_article(
         host = ""
     hosts = set(settings.IMAGE_EXTERNAL_ALLOWLIST)
     hosts.update(extra_hosts)
-    if host in ("habr.com", "www.habr.com"):
+    if host in settings.HABR_PAGE_HOSTS:
         hosts.update(settings.IMAGE_HOSTS_BY_SITE["habr"])
-    elif host in ("github.com", "www.github.com", "raw.githubusercontent.com"):
+    elif host in settings.IMAGE_HOSTS_BY_SITE["github"]:
         hosts.update(settings.IMAGE_HOSTS_BY_SITE["github"])
     elif host:
         hosts.add(host)

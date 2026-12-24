@@ -98,7 +98,7 @@ def _parse_habr_article_url(url: str) -> _HabrArticleRef | None:
         return None
     if parts.scheme.lower() not in ("http", "https"):
         return None
-    if (parts.hostname or "").lower() not in ("habr.com", "www.habr.com"):
+    if (parts.hostname or "").lower() not in settings.HABR_PAGE_HOSTS:
         return None
     match = _HABR_ARTICLE_PATH_RE.match(parts.path)
     if match is None:
@@ -127,7 +127,7 @@ def _parse_habr_bare_article_id(url: str) -> str | None:
         return None
     if parts.scheme.lower() not in ("http", "https"):
         return None
-    if (parts.hostname or "").lower() not in ("habr.com", "www.habr.com"):
+    if (parts.hostname or "").lower() not in settings.HABR_PAGE_HOSTS:
         return None
     match = _HABR_BARE_ARTICLE_PATH_RE.match(parts.path)
     return match.group("article_id") if match is not None else None

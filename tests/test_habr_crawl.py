@@ -934,3 +934,66 @@ def test_cli_crawl_unavailable_linked_page_writes_fb2_with_warning_and_keeps_oth
     assert "html2fb2: предупреждение:" in captured.err
     assert "Недоступна страница" in captured.err
     assert unavailable_url in captured.err
+
+
+def test_habr_hosts_are_read_from_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2.crawl import _is_habr_source
+    from html2fb2.extract import (
+        _parse_habr_article_url,
+        _parse_habr_bare_article_id,
+    )
+    from html2fb2.images import _image_hosts_for_article
+
+    mirror_article = "https://habr-mirror.example/ru/companies/test/articles/12345/"
+    mirror_bare = "https://habr-mirror.example/ru/articles/12345/"
+    assert _parse_habr_article_url(mirror_article) is None
+    assert _parse_habr_bare_article_id(mirror_bare) is None
+    assert not _is_habr_source(mirror_article)
+    assert "habrastorage.org" not in _image_hosts_for_article(mirror_bare)
+
+    with monkeypatch.context() as m:
+        m.setattr(settings, "HABR_PAGE_HOSTS", frozenset({"habr-mirror.example"}))
+        ref = _parse_habr_article_url(mirror_article)
+        assert ref is not None
+        assert ref.article_id == "12345"
+        assert _parse_habr_bare_article_id(mirror_bare) == "12345"
+        assert _is_habr_source(mirror_article)
+        assert "habrastorage.org" in _image_hosts_for_article(mirror_bare)
+        assert _parse_habr_bare_article_id("https://habr.com/ru/articles/12345/") is None
+        assert not _is_habr_source("https://habr.com/ru/articles/12345/")
+        habr_hosts = _image_hosts_for_article(
+            "https://habr.com/ru/companies/test/articles/12345/"
+        )
+        assert "habrastorage.org" not in habr_hosts
+        assert "habr.com" in habr_hosts
+
+    assert _parse_habr_article_url(mirror_article) is None
+    assert _parse_habr_bare_article_id("https://habr.com/ru/articles/12345/") == "12345"
+    assert _is_habr_source("https://habr.com/ru/articles/12345/")
+    assert "habrastorage.org" in _image_hosts_for_article(
+        "https://www.habr.com/ru/companies/test/articles/12345/"
+    )
+
+
+def test_github_web_hosts_are_read_from_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2.crawl import _parse_github_repo_url
+
+    assert _parse_github_repo_url(
+        "https://raw.githubusercontent.com/o/r/main/README.md"
+    ) is None
+    repo = _parse_github_repo_url("https://github.com/o/r")
+    assert repo is not None
+    assert repo.owner == "o"
+    assert repo.repo == "r"
+    with monkeypatch.context() as m:
+        m.setattr(settings, "GITHUB_WEB_HOSTS", frozenset({"gh-mirror.example"}))
+        mirror_repo = _parse_github_repo_url("https://gh-mirror.example/o/r")
+        assert mirror_repo is not None
+        assert mirror_repo.owner == "o"
+        assert mirror_repo.repo == "r"
+        assert _parse_github_repo_url("https://github.com/o/r") is None
+    assert _parse_github_repo_url("https://github.com/o/r") is not None

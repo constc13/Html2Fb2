@@ -1314,3 +1314,25 @@ def test_nested_table_text_is_not_duplicated() -> None:
     assert body_text.count("Inner cell") == 1
     assert "Outer" in body_text
     assert "Right" in body_text
+
+
+def test_parse_date_text_reads_ru_months_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2 import settings
+    from html2fb2.text import _parse_date_text
+
+    assert _parse_date_text("5 января 2026") == date(2026, 1, 5)
+    with monkeypatch.context() as m:
+        m.setattr(
+            settings,
+            "RU_MONTHS",
+            {**settings.RU_MONTHS, "тестября": 7},
+        )
+        assert _parse_date_text("15 тестября 2026") == date(2026, 7, 15)
+    assert _parse_date_text("5 января 2026") == date(2026, 1, 5)
+    with monkeypatch.context() as m:
+        m.setattr(settings, "RU_MONTHS", {"марта": 3})
+        assert _parse_date_text("15 марта 2026") == date(2026, 3, 15)
+        assert _parse_date_text("5 января 2026") is None
+    assert _parse_date_text("5 января 2026") == date(2026, 1, 5)

@@ -129,10 +129,12 @@ def read_url_file(path: str | Path) -> str:
 def _fetch_html_document(
     url: str,
     *,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     client: httpx.Client | None = None,
 ) -> tuple[str, str]:
     """Download an HTML page and return (html, final_url)."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     display_url = _display_url(url)
     if not is_http_url(url):
         raise SourceError(
@@ -203,10 +205,12 @@ class _FetchedHtml(str):
 def fetch_html(
     url: str,
     *,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     client: httpx.Client | None = None,
 ) -> str:
     """Download an HTML page with timeout and HTTP status checks."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     text, final_url = _fetch_html_document(url, timeout=timeout, client=client)
     return _FetchedHtml(text, final_url)
 

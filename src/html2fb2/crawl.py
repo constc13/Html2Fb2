@@ -104,7 +104,7 @@ def _parse_github_repo_url(url: str) -> _GitHubRepo | None:
         return None
     if parts.scheme.lower() not in ("http", "https"):
         return None
-    if (parts.hostname or "").lower() not in ("github.com", "www.github.com"):
+    if (parts.hostname or "").lower() not in settings.GITHUB_WEB_HOSTS:
         return None
     segments = [unquote(segment) for segment in parts.path.split("/") if segment]
     if len(segments) != 2:
@@ -128,7 +128,7 @@ def _is_habr_source(url: str | None) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
-    return (parts.hostname or "").lower() in ("habr.com", "www.habr.com")
+    return (parts.hostname or "").lower() in settings.HABR_PAGE_HOSTS
 
 
 _GITHUB_ADAPTER = _SourceAdapter("github", _is_github_source)
@@ -246,7 +246,7 @@ def _parse_github_doc_link(
     segments = [unquote(segment) for segment in parts.path.split("/") if segment]
     ref_parts = ref.split("/")
     path = ""
-    if host in ("github.com", "www.github.com"):
+    if host in settings.GITHUB_WEB_HOSTS:
         path_start = 3 + len(ref_parts)
         if len(segments) <= path_start or segments[2].lower() != "blob":
             return None
