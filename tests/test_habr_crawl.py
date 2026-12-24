@@ -328,7 +328,7 @@ def test_habr_crawl_page_byte_limit_is_conversion_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     freezetime(monkeypatch)
-    monkeypatch.setattr(convert, "CRAWL_MAX_PAGE_BYTES", 200)
+    monkeypatch.setattr("html2fb2.settings.CRAWL_MAX_PAGE_BYTES", 200)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -349,8 +349,8 @@ def test_habr_crawl_total_byte_limit_is_conversion_error(
     freezetime(monkeypatch)
     seed_page = load_fixture("habr_crawl_seed.html")
     seed_bytes = len(seed_page.encode("utf-8"))
-    monkeypatch.setattr(convert, "CRAWL_MAX_PAGE_BYTES", 100000)
-    monkeypatch.setattr(convert, "CRAWL_MAX_TOTAL_BYTES", seed_bytes + 50)
+    monkeypatch.setattr("html2fb2.settings.CRAWL_MAX_PAGE_BYTES", 100000)
+    monkeypatch.setattr("html2fb2.settings.CRAWL_MAX_TOTAL_BYTES", seed_bytes + 50)
     linked = make_habr_page("1076595", "Статья A", "<p>" + "Текст A. " * 30 + "</p>")
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -631,7 +631,7 @@ def test_habr_crawl_seed_ru_articles_url_is_limited_by_session(
     seed_page = linkless_seed_page()
     assert len(seed_page.encode("utf-8")) > 2000
     assert "<a " not in seed_page
-    monkeypatch.setattr(convert, "CRAWL_MAX_PAGE_BYTES", 200)
+    monkeypatch.setattr("html2fb2.settings.CRAWL_MAX_PAGE_BYTES", 200)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -658,7 +658,7 @@ def test_habr_crawl_seed_url_file_is_limited_by_session(
     seed_page = linkless_seed_page()
     assert len(seed_page.encode("utf-8")) > 2000
     assert "<a " not in seed_page
-    monkeypatch.setattr(convert, "CRAWL_MAX_PAGE_BYTES", 200)
+    monkeypatch.setattr("html2fb2.settings.CRAWL_MAX_PAGE_BYTES", 200)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

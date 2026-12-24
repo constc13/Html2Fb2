@@ -255,7 +255,7 @@ def test_total_image_budget_stops_further_downloads(
 ) -> None:
     freezetime(monkeypatch)
     records: list[str] = []
-    monkeypatch.setattr(convert, "IMAGE_MAX_TOTAL_BYTES", len(PNG) * 2)
+    monkeypatch.setattr("html2fb2.settings.IMAGE_MAX_TOTAL_BYTES", len(PNG) * 2)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -297,7 +297,7 @@ def test_image_count_budget_stops_further_downloads(
 ) -> None:
     freezetime(monkeypatch)
     records: list[str] = []
-    monkeypatch.setattr(convert, "IMAGE_MAX_COUNT", 2)
+    monkeypatch.setattr("html2fb2.settings.IMAGE_MAX_COUNT", 2)
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
