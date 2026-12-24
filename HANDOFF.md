@@ -1,8 +1,8 @@
 # HANDOFF — Html2Fb2
 
-- **Дата:** 2026-12-23
+- **Дата:** 2026-12-24
 - **Ветка:** `main`
-- **Последний коммит:** доставка 0017 (этот коммит, см. `git log -1`)
+- **Последний коммит:** доставка 0018 (этот коммит, см. `git log -1`)
 - **Рабочее дерево:** чистое
 - **Пуш:** выполнен; `main` синхронизирован с `origin/main`
 
@@ -22,7 +22,9 @@ case-collisions, тесты атомарности, SHA-пины CI), `0014` (л
 с единым FB2-сборником, opt-in `--images` с бюджетом) реализованы и
 проверены; `0017` (устранение follow-up'ов 0016: ручные redirect'ы обхода,
 README discovery через GitHub API, табличные изображения без бинарников)
-реализован и проверен этим коммитом; 0010–0016 отмечены `done`.
+реализован и проверен этим коммитом; `0018` (декомпозиция `convert.py`
+на модули и дедуп fetch-циклов, поведение побайтно прежнее) реализован и
+проверен этим коммитом; 0010–0017 отмечены `done`.
 
 Итоговое поведение сборщика Habr-серий (`src/html2fb2/convert.py`):
 
@@ -94,24 +96,32 @@ README discovery через GitHub API, табличные изображени�
 
 ## Ключевые файлы
 
-- `src/html2fb2/convert.py` — Habr-извлечение, сборка книги, внутренние ссылки,
-  адаптеры источников (GitHub README), обход (`_CrawlSession`), markdown-конвертер,
-  изображения/`<binary>`.
+- `src/html2fb2/convert.py` — фасад и пайплайн (~465 строк): `save_fb2`,
+  `convert_source`, `html_to_fb2`, сборка Habr-книги (`_build_book`) и
+  реэкспорт имён, импортируемых CLI/тестами.
+- `src/html2fb2/settings.py` / `errors.py` — константы (лимиты, хосты,
+  namespace'ы) и семейство `ConversionError`; весь код читает их динамически
+  как `settings.X`, монкейпатчи тестов — на `html2fb2.settings`.
+- `src/html2fb2/model.py`, `text.py`, `markdown.py`, `extract.py`
+  (+ `html_blocks.py`), `render.py`, `fetch.py`, `images.py`, `crawl.py` —
+  модель, текст/даты, markdown-конвертер, HTML-extraction, FB2-рендер,
+  загрузка/обход (`_CrawlSession`, шов `html2fb2.fetch.fetch_html`),
+  image-пайплайн, адаптеры источников.
 - `src/html2fb2/cli.py` — флаги `--crawl`, `--images`, `--image-host`.
 - `tests/test_habr.py` — 47 тестов по Habr-сценарию (офлайн, `MockTransport`).
 - `tests/test_github_adapter.py`, `test_habr_crawl.py`, `test_images.py`,
-  `test_cli_expansion.py` — 59 тестов расширения источников и follow-up'ов
-  0016/0017 (офлайн).
+  `test_cli_expansion.py` — 61 тест расширения источников и follow-up'ов
+  0016/0017/0018 (офлайн).
 - `tests/fixtures/habr_part1.html`, `habr_part2.html`, `habr_part3.html`,
   `habr_single.html` — локальные fixtures.
-- `plans/0004-review-remediations.md` … `plans/0017-source-expansion-followups.md` —
-  планы 0004–0017 (0004–0016 со статусом `done` и разделами «Результат»;
-  0017 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
+- `plans/0004-review-remediations.md` … `plans/0018-convert-decomposition.md` —
+  планы 0004–0018 (0004–0017 со статусом `done` и разделами «Результат»;
+  0018 — доставка этим коммитом); `plans/0003-karmannaya-kniga-typescript.md` —
   критерий про список частей уточнён.
 
 ## Проверки
 
-- `uv run pytest -q` → `235 passed, 1 skipped` (полностью офлайн, Windows;
+- `uv run pytest -q` → `237 passed, 1 skipped` (полностью офлайн, Windows;
   полный suite на Linux не выполняется — `test_resolve_output_path_directory_with_trailing_separator`
   ждёт Windows-разделитель; CI-job `posix` поэтому запускает только
   `tests/test_fb_skill_scripts.py` → `14 passed`)
@@ -126,6 +136,12 @@ README discovery через GitHub API, табличные изображени�
   `habr.com/ru/articles/1076594/ --crawl --images` → `VALID`; форма ответа
   `api.github.com/repos/justxor/Harness_ru/readme` (`name`/`path`/`download_url`/
   `url?ref=`) сверена с парсером.
+- Проверки плана 0018: побайтовый хеш-слепок `html_to_fb2` на всех
+  `tests/fixtures/*.html` против базы `a843582` — IDENTICAL (включая штатные
+  `ExtractionError`/`FetchError` на `habr_part1/2/3`); дифференциальная
+  проба база↔HEAD по 21 сетевому сценарию (`MockTransport`) — все совпали;
+  suite зелёный на HEAD и на промежуточных коммитах (`refactor:` шаг за
+  шагом); живой прогон одиночной статьи → `VALID`.
 - `uv run html2fb2 "In\Карманная книга по TypeScript.url"` → файл собран;
   `validate_fb2.py` → `VALID`
 - Независимый аудит FB2: 8 верхних секций `part-1`…`part-8`; ровно 8
@@ -181,19 +197,27 @@ README discovery через GitHub API, табличные изображени�
   Reviewer `opencode-go/minimax-m3.1-flash` → раунд 1 `ACCEPT` (6 minor,
   два кодовых закрыты итерацией 2, остальные — тексты плана/`HANDOFF` и
   follow-up'ы 0018).
+- План 0018: Coder `opencode-go/deepseek-v4.1-flash`, 2 итерации (12
+  refactor-коммитов + фикс-коммит) → `DONE`; Reviewer
+  `opencode-go/minimax-m3.1-flash` → раунд 1 `CHANGES_REQUESTED` (blocker:
+  дедуп изменил тип ошибки декодирования), раунд 2 `ACCEPT` (4 minor,
+  не блокируют).
 
 ## Остаточные замечания / follow-up
 
-- Декомпозиция `convert.py` (~5400 строк): markdown-конвертер, crawl-сессию
-  (`fetch_text`/`fetch_bytes` — дедуп похожих циклов) и image-пайплайн стоит
-  разнести по модулям (план 0018).
 - Критерий «ни один запрос вне allowed_hosts» выполнен для `_CrawlSession`
   (обход); сид `--crawl` по URL вне Habr/GitHub грузится предсуществующим
-  одиночным загрузчиком `follow_redirects=True` (вне объёма 0017).
+  одиночным загрузчиком `follow_redirects=True` (вне объёма 0017/0018).
 - Анонимный GitHub API имеет rate limit; к нему обращаемся только при двух
   404 быстрого пути, при 403 ошибка текстовая и понятна.
+- Реэкспорты фасада `convert.py` (8 имён) подсветит будущий lint-гейт
+  (`ruff F401`): при подключении линтера закрыть `__all__` или per-file ignore.
+- Мелочи после 0018: аннотация `_iter_inline_links` — `list[Inline]` вместо
+  `Sequence`; guard `max_bytes is None` внутри цикла и английские тексты
+  `RuntimeError` (внутренние инварианты); в регресс-тесте декодирования
+  можно закрепить `match="Некорректный URL"`.
 - Поддержка прочих сайтов, произвольных GitHub-страниц (не корень репо),
-  авторизованного контента и видео — вне объёма планов 0003–0017.
+  авторизованного контента и видео — вне объёма планов 0003–0018.
 
 ## Как продолжить
 
