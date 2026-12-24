@@ -54,6 +54,12 @@ def normalize_text(text: str) -> str:
     return " ".join(text.split())
 
 
+def restore_leading_pad(line: str) -> str:
+    """Map a leading run of the visible filler U+00B7 back to spaces."""
+    pad = len(line) - len(line.lstrip("\u00b7"))
+    return " " * pad + line[pad:]
+
+
 def make_client(handler) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -165,7 +171,7 @@ def test_github_readme_structures_links_and_mermaid() -> None:
     assert "За пределы" in body_text
     # Mermaid is preserved as a code block, never executed.
     code_blocks = [
-        line.replace("\u00a0", " ")
+        restore_leading_pad(line)
         for line in root.xpath(".//fb:poem//fb:code/text()", namespaces=NS)
     ]
     assert all("\n" not in block for block in code_blocks)
@@ -211,12 +217,12 @@ def test_github_readme_diagram_codeblock_renders_line_by_line() -> None:
     assert len(raw_stanzas) == 2
     assert raw_stanzas[0] == expected_stanzas[0]
     reconstructed = [
-        [line.replace("\u00a0", " ") for line in stanza]
+        [restore_leading_pad(line) for line in stanza]
         for stanza in raw_stanzas
     ]
     assert reconstructed == expected_stanzas
-    assert raw_stanzas[1][2].startswith("\u00a0" * 9 + "░░░░░░░░")
-    assert raw_stanzas[1][3].startswith("\u00a0\u00a0шаг 1")
+    assert raw_stanzas[1][2].startswith("\u00b7" * 9 + "░░░░░░░░")
+    assert raw_stanzas[1][3].startswith("\u00b7\u00b7шаг 1")
     assert diagram.xpath(".//fb:empty-line", namespaces=NS) == []
     assert all(line for stanza in raw_stanzas for line in stanza)
     assert all("\n" not in line for stanza in raw_stanzas for line in stanza)

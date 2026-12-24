@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 from datetime import date
 from html import escape as html_escape
 from pathlib import Path
@@ -104,6 +105,25 @@ def normalize_text(text: str) -> str:
     return " ".join(text.split())
 
 
+def restore_leading_pad(line: str) -> str:
+    """Map a leading run of the visible filler U+00B7 back to spaces."""
+    pad = len(line) - len(line.lstrip("\u00b7"))
+    return " " * pad + line[pad:]
+
+
+def restore_line_leading_pads(text: str) -> str:
+    """Same mapping applied to every physical line of a raw text run.
+
+    Pretty-print indentation may precede the filler at a line start, so the
+    run is detected after optional horizontal whitespace.
+    """
+    return re.sub(
+        "(?m)^([ \t]*)(\u00b7+)",
+        lambda match: match.group(1) + " " * len(match.group(2)),
+        text,
+    )
+
+
 def poem_stanzas(poem: etree._Element) -> list[list[str]]:
     stanzas: list[list[str]] = []
     for stanza in poem.findall("fb:stanza", NS):
@@ -154,7 +174,7 @@ def fb2_body_block_lines(root: etree._Element) -> list[str]:
                 continue
             if local_name == "poem":
                 for stanza in poem_stanzas(child):
-                    code_lines.extend(stanza)
+                    code_lines.extend(restore_leading_pad(line) for line in stanza)
                 continue
             if local_name == "p":
                 code = child.find("fb:code", NS)
@@ -164,7 +184,7 @@ def fb2_body_block_lines(root: etree._Element) -> list[str]:
                     and not child.text
                     and not code.tail
                 ):
-                    code_lines.append(code.text or "")
+                    code_lines.append(restore_leading_pad(code.text or ""))
                     continue
             flush_code_lines()
             if local_name in ("p", "subtitle"):
@@ -200,7 +220,7 @@ def fb2_code_block_texts(root: etree._Element) -> list[str]:
                     and not child.text
                     and not code.tail
                 ):
-                    current.append((code.text or "").replace("\u00a0", " "))
+                    current.append(restore_leading_pad(code.text or ""))
                 else:
                     flush()
             elif local_name == "poem":
@@ -210,7 +230,7 @@ def fb2_code_block_texts(root: etree._Element) -> list[str]:
                     if stanza_index:
                         poem_lines.append("")
                     poem_lines.extend(
-                        line.replace("\u00a0", " ") for line in stanza
+                        restore_leading_pad(line) for line in stanza
                     )
                 if poem_lines:
                     blocks.append("\n".join(poem_lines))
@@ -511,7 +531,9 @@ def test_pytex_text_matches_expected_fixture(pytex_root) -> None:
     )
     expected_full = normalize_text(" ".join(expected))
     actual_full = normalize_text(
-        "".join(pytex_root.xpath("./fb:body//text()", namespaces=NS))
+        restore_line_leading_pads(
+            "".join(pytex_root.xpath("./fb:body//text()", namespaces=NS))
+        )
     )
     assert actual_full == expected_full
     # Intro text is not duplicated in metadata or annotation.
@@ -686,7 +708,7 @@ def test_semantic_article_structure_and_inline_markup(semantic_xml: str, semanti
     assert poem_stanzas(second_poems[0]) == [
         [
             "def deploy():",
-            "\u00a0\u00a0\u00a0\u00a0print(\"go\")",
+            "\u00b7\u00b7\u00b7\u00b7print(\"go\")",
         ]
     ]
     blockquote_paragraph = second_section.xpath(
@@ -1075,11 +1097,11 @@ def test_code_block_renders_lines_preserving_whitespace_and_crlf() -> None:
     assert len(poems) == 1
     stanzas = poem_stanzas(poems[0])
     assert stanzas == [
-        ["\u00a0\u00a0██░░  "],
+        ["\u00b7\u00b7██░░  "],
         ["line 2\t", "third"],
     ]
     reconstructed = "\n\n".join(
-        "\n".join(line.replace("\u00a0", " ") for line in stanza)
+        "\n".join(restore_leading_pad(line) for line in stanza)
         for stanza in stanzas
     )
     assert reconstructed == source.replace("\r\n", "\n").replace("\r", "\n")
@@ -1107,11 +1129,11 @@ def test_single_line_code_block_renders_as_one_poem_line() -> None:
     assert [etree.QName(child).localname for child in children] == ["poem"]
     poems = root.xpath(".//fb:poem", namespaces=NS)
     assert poem_stanzas(poems[0]) == [[
-        "\u00a0\u00a0\u00a0\u00a0print(\"ok\")",
+        "\u00b7\u00b7\u00b7\u00b7print(\"ok\")",
     ]]
     raw = poems[0].xpath(".//fb:v/fb:code/text()", namespaces=NS)
-    assert raw == ["\u00a0\u00a0\u00a0\u00a0print(\"ok\")"]
-    assert raw[0].replace("\u00a0", " ") == source
+    assert raw == ["\u00b7\u00b7\u00b7\u00b7print(\"ok\")"]
+    assert restore_leading_pad(raw[0]) == source
 
 
 def test_code_block_blank_line_splits_poem_into_stanzas() -> None:
@@ -1172,11 +1194,11 @@ def test_code_block_leading_spaces_become_nbsp_and_round_trip() -> None:
     assert raw_lines == [
         "Схема",
         "p=0.01   ████████░░░░░░░░  остаётся 60%",
-        "\u00a0" * 9 + "░░░░░░░░████████  теряется 30%",
-        "\u00a0\u00a0шаг 1    шаг 2    шаг 3",
+        "\u00b7" * 9 + "░░░░░░░░████████  теряется 30%",
+        "\u00b7\u00b7шаг 1    шаг 2    шаг 3",
     ]
     reconstructed = "\n\n".join(
-        "\n".join(line.replace("\u00a0", " ") for line in stanza)
+        "\n".join(restore_leading_pad(line) for line in stanza)
         for stanza in poem_stanzas(root.xpath(".//fb:poem", namespaces=NS)[0])
     )
     assert reconstructed == source
@@ -1205,7 +1227,7 @@ def test_leading_blank_lines_and_empty_code_blocks_emit_nothing() -> None:
     poems = root.xpath(".//fb:poem", namespaces=NS)
     assert len(poems) == 1
     assert poem_stanzas(poems[0]) == [
-        ["\u00a0\u00a0first"],
+        ["\u00b7\u00b7first"],
         ["last"],
     ]
     assert root.xpath(".//fb:empty-line", namespaces=NS) == []

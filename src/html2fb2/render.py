@@ -485,19 +485,22 @@ def _render_image_block(parent: etree._Element, image: Image) -> None:
         etree.SubElement(parent, _qn("p")).text = image.caption
 
 
-_NBSP = "\u00a0"
+#: Target FB2 reader trims even U+00A0 at line start, so leading indents use
+# the same visible filler as tables. shortcut: assumes monospace width of the
+# filler; revisit if the reader renders it narrower than a space.
+_LEADING_PAD = "\u00b7"
 
 
 def _preserve_leading_spaces(line: str) -> str:
-    """Replace only the leading run of ASCII spaces with no-break spaces.
+    """Replace only the leading run of ASCII spaces with visible padding.
 
-    FB2 readers strip leading ordinary spaces in rendered lines, which shifts
-    ASCII/box diagrams to the left. U+00A0 has the same monospaced width and is
-    preserved by readers; interior and trailing spaces stay untouched.
+    FB2 readers strip leading whitespace (U+00A0 included) when rendering,
+    which shifts ASCII/box diagrams to the left. A visible filler keeps the
+    columns aligned; interior and trailing spaces stay untouched.
     """
     stripped = line.lstrip(" ")
     indent = len(line) - len(stripped)
-    return _NBSP * indent + stripped
+    return _LEADING_PAD * indent + stripped
 
 
 def _code_poem_stanzas(text: str) -> list[list[str]]:
