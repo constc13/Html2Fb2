@@ -15,9 +15,7 @@ from lxml import etree
 
 from html2fb2 import __version__, settings
 from html2fb2.errors import ConversionError
-from html2fb2.extract import _chapter_anchor
-from html2fb2.fetch import _display_url
-from html2fb2.images import _normalize_image_url
+from html2fb2.fetch import _display_url, _normalize_image_url
 from html2fb2.mermaid_assets import MERMAID_ASSETS
 from html2fb2.model import (
     Article,
@@ -41,6 +39,7 @@ from html2fb2.model import (
     TableCell,
     Text,
     _INLINE_WRAPPERS,
+    _chapter_anchor,
 )
 from html2fb2.text import (
     _inline_plain_text,

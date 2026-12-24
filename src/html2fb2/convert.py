@@ -15,11 +15,10 @@ import httpx
 from html2fb2 import settings
 from html2fb2.crawl import (
     ConversionResult,
-    _GITHUB_ADAPTER,
-    _HABR_ADAPTER,
     _convert_github,
     _convert_habr_crawl,
-    _detect_adapter,
+    _is_github_source,
+    _is_habr_source,
     _parse_github_repo_url,
 )
 from html2fb2.errors import (
@@ -317,14 +316,11 @@ def convert_source(
     extra_image_hosts = _normalize_image_hosts(image_hosts)
     source_text = str(source).strip()
     url = _remote_url_from_source(source_text)
-    adapter = _detect_adapter(url)
-    if adapter is _GITHUB_ADAPTER:
-        assert url is not None
+    if url is not None and _is_github_source(url):
         repo = _parse_github_repo_url(url)
         assert repo is not None
         return _convert_github(
             repo,
-            source_url=url,
             crawl=crawl,
             images=images,
             client=client,
@@ -332,7 +328,7 @@ def convert_source(
             warnings=warnings,
             extra_image_hosts=extra_image_hosts,
         )
-    if adapter is _HABR_ADAPTER and crawl and url is not None:
+    if crawl and url is not None and _is_habr_source(url):
         return _convert_habr_crawl(
             url,
             images=images,

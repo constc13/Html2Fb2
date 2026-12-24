@@ -6,7 +6,7 @@ import hashlib
 import json
 import posixpath
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -55,12 +55,6 @@ from html2fb2.render import render_book_fb2, render_fb2
 class ConversionResult:
     xml: str
     warnings: list[str]
-
-
-@dataclass(frozen=True, slots=True)
-class _SourceAdapter:
-    name: str
-    matches: Callable[[str | None], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,23 +123,6 @@ def _is_habr_source(url: str | None) -> bool:
     except ValueError:
         return False
     return (parts.hostname or "").lower() in settings.HABR_PAGE_HOSTS
-
-
-_GITHUB_ADAPTER = _SourceAdapter("github", _is_github_source)
-_HABR_ADAPTER = _SourceAdapter("habr", _is_habr_source)
-_GENERIC_ADAPTER = _SourceAdapter("generic", lambda _url: True)
-
-
-def _detect_adapter(url: str | None) -> _SourceAdapter:
-    if _GITHUB_ADAPTER.matches(url):
-        return _GITHUB_ADAPTER
-    if _HABR_ADAPTER.matches(url):
-        return _HABR_ADAPTER
-    return _GENERIC_ADAPTER
-
-
-
-
 
 
 def _resolve_repo_relative(path: str) -> str | None:
@@ -329,7 +306,7 @@ def _github_article(
             anchors=analysis.anchors,
         )
 
-    html, _title = _markdown_to_html(
+    html = _markdown_to_html(
         markdown,
         fallback_title=fallback_title,
         author=doc.repo.owner,
@@ -522,7 +499,6 @@ def _collection_book(
 def _convert_github(
     repo: _GitHubRepo,
     *,
-    source_url: str,
     crawl: bool,
     images: bool,
     client: httpx.Client | None,

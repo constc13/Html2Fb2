@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from html import escape as _html_escape, unescape as _html_unescape
 from urllib.parse import unquote
 
+from html2fb2 import settings
 from html2fb2.text import _normalize_space
 
 
@@ -21,8 +22,6 @@ _MD_QUOTE_RE = re.compile(r"^ {0,3}>[ \t]?(.*)$")
 _MD_LIST_RE = re.compile(r"^([ \t]*)([-+*]|\d+[.)])[ \t]+(.*)$")
 
 _GITHUB_ANCHOR_PREFIX = "gh-"
-_MD_ANCHOR_ATTR = "data-html2fb2-anchor"
-_MD_INTERNAL_LINK_ATTR = "data-html2fb2-internal"
 
 
 def _md_plain_text(text: str) -> str:
@@ -81,7 +80,7 @@ def _md_heading_html(
     level: int, content_html: str, anchor_id: str, targeted: bool
 ) -> str:
     attrs = (
-        f' {_MD_ANCHOR_ATTR}="{_html_escape(anchor_id)}"'
+        f' {settings.MD_ANCHOR_ATTR}="{_html_escape(anchor_id)}"'
         if targeted
         else ""
     )
@@ -227,7 +226,7 @@ def _md_inline(text: str, resolver: Callable[[str, str], str | None]) -> str:
                 resolved = resolver("link", dest)
                 if resolved:
                     internal = (
-                        f' {_MD_INTERNAL_LINK_ATTR}="1"'
+                        f' {settings.MD_INTERNAL_LINK_ATTR}="1"'
                         if resolved.startswith("#")
                         else ""
                     )
@@ -714,11 +713,9 @@ def _markdown_to_html(
     fallback_title: str,
     author: str,
     resolver: Callable[[str, str], str | None],
-    analysis: _MarkdownAnalysis | None = None,
-) -> tuple[str, str]:
+    analysis: _MarkdownAnalysis,
+) -> str:
     normalized = markdown.replace("\r\n", "\n").replace("\r", "\n")
-    if analysis is None:
-        analysis = _analyze_markdown(normalized)
     ctx = _MarkdownContext(
         resolver=resolver,
         anchor_prefix=analysis.anchor_prefix,
@@ -737,4 +734,4 @@ def _markdown_to_html(
         f"{body}"
         "</article></body></html>"
     )
-    return html, title
+    return html

@@ -1169,7 +1169,7 @@ def test_code_block_blank_line_splits_poem_into_stanzas() -> None:
     assert poems[0].xpath("./fb:stanza/fb:v/fb:code", namespaces=NS)
 
 
-def test_code_block_leading_spaces_become_nbsp_and_round_trip() -> None:
+def test_code_block_leading_spaces_become_visible_pad_and_round_trip() -> None:
     source = (
         "Схема\n"
         "\n"

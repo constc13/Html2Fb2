@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import SplitResult, urljoin, urlsplit
+from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -60,7 +60,23 @@ def is_http_url(value: str) -> bool:
     return _split_http_url(value) is not None
 
 
-def _decode_url_bytes(raw: bytes) -> str:
+def _normalize_image_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    netloc = host
+    if parts.port is not None and not (
+        (scheme == "http" and parts.port == 80)
+        or (scheme == "https" and parts.port == 443)
+    ):
+        netloc = f"{host}:{parts.port}"
+    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+
+
+def _decode_text_bytes(raw: bytes) -> str:
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -83,7 +99,7 @@ def read_url_file(path: str | Path) -> str:
     if not file_path.is_file():
         raise SourceError(f"Ожидался файл .url, но путь не является файлом: {file_path}")
     try:
-        text = _decode_url_bytes(file_path.read_bytes())
+        text = _decode_text_bytes(file_path.read_bytes())
     except (OSError, UnicodeDecodeError) as exc:
         raise SourceError(f"Не удалось прочитать файл {file_path}: {exc}") from exc
 
@@ -508,9 +524,9 @@ class _CrawlSession:
         raw, final_url, encoding = result
         try:
             try:
-                text = raw.decode(encoding) if encoding else _decode_url_bytes(raw)
+                text = raw.decode(encoding) if encoding else _decode_text_bytes(raw)
             except (LookupError, UnicodeDecodeError):
-                text = _decode_url_bytes(raw)
+                text = _decode_text_bytes(raw)
         except (UnicodeError, ValueError) as exc:
             raise FetchError(
                 f"Некорректный URL {display_url}: {_display_url(str(exc))}"

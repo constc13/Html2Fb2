@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -14,6 +14,7 @@ from html2fb2.fetch import (
     _CrawlSession,
     _display_url,
     _host_allowed,
+    _normalize_image_url,
     _use_client,
     is_http_url,
 )
@@ -29,22 +30,6 @@ from html2fb2.model import (
     TableBlock,
     _INLINE_WRAPPERS,
 )
-
-
-def _normalize_image_url(url: str) -> str:
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return url
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    netloc = host
-    if parts.port is not None and not (
-        (scheme == "http" and parts.port == 80)
-        or (scheme == "https" and parts.port == 443)
-    ):
-        netloc = f"{host}:{parts.port}"
-    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
 
 class _ImageSkip(Exception):

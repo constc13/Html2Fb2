@@ -28,6 +28,7 @@ from html2fb2.model import (
     Subtitle,
     Text,
     _INLINE_WRAPPERS,
+    _chapter_anchor,
 )
 from html2fb2.text import (
     _clean_published_text,
@@ -415,10 +416,6 @@ def _extract_habr_article(
         blocks=blocks,
         chapters=chapters,
     )
-
-
-def _chapter_anchor(part: int) -> str:
-    return f"part-{part}"
 
 
 def _iter_inline_links(nodes: list[Inline]) -> Iterator[Link]:
