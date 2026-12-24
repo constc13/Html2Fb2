@@ -485,6 +485,56 @@ def _render_image_block(parent: etree._Element, image: Image) -> None:
         etree.SubElement(parent, _qn("p")).text = image.caption
 
 
+_NBSP = "\u00a0"
+
+
+def _preserve_leading_spaces(line: str) -> str:
+    """Replace only the leading run of ASCII spaces with no-break spaces.
+
+    FB2 readers strip leading ordinary spaces in rendered lines, which shifts
+    ASCII/box diagrams to the left. U+00A0 has the same monospaced width and is
+    preserved by readers; interior and trailing spaces stay untouched.
+    """
+    stripped = line.lstrip(" ")
+    indent = len(line) - len(stripped)
+    return _NBSP * indent + stripped
+
+
+def _code_poem_stanzas(text: str) -> list[list[str]]:
+    """Group non-empty code lines into poem stanzas split by blank lines.
+
+    Leading and trailing blank lines are dropped (a stanza needs at least one
+    line), and a block with no non-empty lines yields no stanzas.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    stanzas: list[list[str]] = []
+    current: list[str] = []
+    for line in normalized.split("\n"):
+        if line:
+            current.append(_preserve_leading_spaces(line))
+            continue
+        if current:
+            stanzas.append(current)
+            current = []
+    if current:
+        stanzas.append(current)
+    return stanzas
+
+
+def _append_code_poem(
+    parent: etree._Element, stanzas: Sequence[Sequence[str]]
+) -> None:
+    if not stanzas:
+        return
+    poem = etree.SubElement(parent, _qn("poem"))
+    for stanza_lines in stanzas:
+        stanza = etree.SubElement(poem, _qn("stanza"))
+        for line in stanza_lines:
+            verse = etree.SubElement(stanza, _qn("v"))
+            code = etree.SubElement(verse, _qn("code"))
+            code.text = line
+
+
 def _render_block(parent: etree._Element, block: Block) -> None:
     if isinstance(block, Image):
         _render_image_block(parent, block)
@@ -498,21 +548,13 @@ def _render_block(parent: etree._Element, block: Block) -> None:
         subtitle = etree.SubElement(parent, _qn("subtitle"))
         _append_inlines(subtitle, block.inlines)
     elif isinstance(block, CodeBlock):
-        text = block.text.replace("\r\n", "\n").replace("\r", "\n")
-        for line in text.split("\n"):
-            if line:
-                paragraph = etree.SubElement(parent, _qn("p"))
-                code = etree.SubElement(paragraph, _qn("code"))
-                code.text = line
-            else:
-                etree.SubElement(parent, _qn("empty-line"))
+        _append_code_poem(parent, _code_poem_stanzas(block.text))
     elif isinstance(block, ListBlock):
         _render_list(parent, block, 0)
     elif isinstance(block, TableBlock):
-        for line in _table_lines(block):
-            paragraph = etree.SubElement(parent, _qn("p"))
-            code = etree.SubElement(paragraph, _qn("code"))
-            code.text = line
+        lines = [_preserve_leading_spaces(line) for line in _table_lines(block)]
+        if lines:
+            _append_code_poem(parent, [lines])
 
 
 _INDENT_ELEMENTS = {
@@ -525,6 +567,8 @@ _INDENT_ELEMENTS = {
     "section",
     "title",
     "annotation",
+    "poem",
+    "stanza",
 }
 
 

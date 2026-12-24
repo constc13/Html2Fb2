@@ -164,7 +164,10 @@ def test_github_readme_structures_links_and_mermaid() -> None:
     assert all(href[1:] in section_ids for href in internal_hrefs)
     assert "За пределы" in body_text
     # Mermaid is preserved as a code block, never executed.
-    code_blocks = root.xpath(".//fb:p/fb:code/text()", namespaces=NS)
+    code_blocks = [
+        line.replace("\u00a0", " ")
+        for line in root.xpath(".//fb:poem//fb:code/text()", namespaces=NS)
+    ]
     assert all("\n" not in block for block in code_blocks)
     assert "graph TD" in code_blocks
     assert "  A --> B" in code_blocks
@@ -178,41 +181,45 @@ def test_github_readme_structures_links_and_mermaid() -> None:
 
 
 def test_github_readme_diagram_codeblock_renders_line_by_line() -> None:
-    expected = [
-        "Схема 4. Как падает надёжность прогона",
-        "",
-        "p=0.01   ████████░░░░░░░░  остаётся 60%",
-        "p=0.05   ██████░░░░░░░░░░  остаётся 40%",
-        "         ░░░░░░░░████████  теряется 30%",
-        "  шаг 1    шаг 2    шаг 3",
+    expected_stanzas = [
+        ["Схема 4. Как падает надёжность прогона"],
+        [
+            "p=0.01   ████████░░░░░░░░  остаётся 60%",
+            "p=0.05   ██████░░░░░░░░░░  остаётся 40%",
+            "         ░░░░░░░░████████  теряется 30%",
+            "  шаг 1    шаг 2    шаг 3",
+        ],
     ]
     records: list[str] = []
     with make_client(github_handler(records, {})) as client:
         result = convert_source(REPO_URL, client=client)
     validate_against_xsd(result.xml)
     root = parse_fb2(result.xml)
-    paragraphs = root.xpath(".//fb:p[fb:code]", namespaces=NS)
-    first = next(
-        paragraph
-        for paragraph in paragraphs
-        if paragraph.find("fb:code", namespaces=NS).text == expected[0]
+    poems = root.xpath(".//fb:poem", namespaces=NS)
+    diagram = next(
+        poem
+        for poem in poems
+        if poem.xpath(
+            "string(./fb:stanza[1]/fb:v[1]/fb:code)", namespaces=NS
+        )
+        == expected_stanzas[0][0]
     )
-    parent = first.getparent()
-    assert parent is not None
-    start = parent.index(first)
-    rendered: list[str] = []
-    for child in list(parent)[start : start + len(expected)]:
-        if not isinstance(child.tag, str):
-            continue
-        if etree.QName(child).localname == "empty-line":
-            rendered.append("")
-            continue
-        code = child.find("fb:code", namespaces=NS)
-        assert code is not None
-        assert len(child) == 1
-        rendered.append(code.text or "")
-    assert rendered == expected
-    assert all("\n" not in line for line in rendered)
+    raw_stanzas = [
+        [code.text or "" for code in stanza.xpath("./fb:v/fb:code", namespaces=NS)]
+        for stanza in diagram.findall("fb:stanza", namespaces=NS)
+    ]
+    assert len(raw_stanzas) == 2
+    assert raw_stanzas[0] == expected_stanzas[0]
+    reconstructed = [
+        [line.replace("\u00a0", " ") for line in stanza]
+        for stanza in raw_stanzas
+    ]
+    assert reconstructed == expected_stanzas
+    assert raw_stanzas[1][2].startswith("\u00a0" * 9 + "░░░░░░░░")
+    assert raw_stanzas[1][3].startswith("\u00a0\u00a0шаг 1")
+    assert diagram.xpath(".//fb:empty-line", namespaces=NS) == []
+    assert all(line for stanza in raw_stanzas for line in stanza)
+    assert all("\n" not in line for stanza in raw_stanzas for line in stanza)
     assert records == [f"{RAW}/README.md"]
 
 
