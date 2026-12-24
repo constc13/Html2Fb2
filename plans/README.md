@@ -34,4 +34,4 @@
 | 0018 | [Декомпозиция convert.py и дедуп fetch-циклов](0018-convert-decomposition.md) | done |
 | 0019 | [Внутренние ссылки оглавления GitHub README в FB2](0019-github-readme-toc.md) | done |
 | 0020 | [Корректное отображение code blocks и таблиц в FB2](0020-fb2-codeblock-layout.md) | done |
-| 0021 | [Отрисовка Mermaid-диаграмм в FB2 картинками](0021-render-mermaid-diagrams.md) | in-progress |
+| 0021 | [Отрисовка Mermaid-диаграмм в FB2 картинками](0021-render-mermaid-diagrams.md) | done |

@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-24
-- **Статус:** in-progress
+- **Статус:** done
 - **Remote:** `constc13/Html2Fb2`
 - **Основание:** пользователь прислал скриншоты схем 5 («Дерево атрибуции слоя
   отказа») и 3 («Контур управления агентом») из `Harness_ru` и попросил
@@ -117,3 +117,49 @@
 - FBReader может масштабировать широкие диаграммы под ширину экрана; нужно
   проверить, что подписи остаются читаемыми (при необходимости выбрать
   более компактную компоновку/разрешение при отрисовке).
+
+## Результат
+
+- Реализация слита в `main` через PR #22 (squash `d3e34ce`); CI `tests` и
+  `posix` зелёные (run `51556633252`), `approve` пропущен по правилу
+  self-approval. Ветка `feat/embed-mermaid-diagrams` удалена локально и на
+  remote, `main` обновлён ff-only.
+- Все 12 Mermaid-блоков Harness_ru (11 `flowchart` и 1 `stateDiagram-v2`)
+  отрисованы в полные PNG (`@mermaid-js/mermaid-cli`, тёмная тема, scale 2,
+  без обрезки и кнопок UI) и лежат в `src/html2fb2/assets/mermaid/<sha256>.png`
+  (12 файлов, ~1,69 МБ). Реестр `src/html2fb2/mermaid_assets.py`
+  (`MERMAID_ASSETS`) сопоставляет SHA-256 нормализованного текста с файлом
+  PNG и `alt`; проверено, что все PNG и реестр входят в wheel пакета.
+- `render.py::_mermaid_image` подключён через `_code_block_image` к
+  `_apply_block_overrides`: известный Mermaid заменяется встроенным `Image`
+  (`image/png`) независимо от `--images`; схема 4 сохранена; неизвестный
+  Mermaid остаётся poem-текстом. При отсутствии файла PNG из реестра
+  (`FileNotFoundError`) конвертация не падает, а блок уходит в poem-fallback.
+- Офлайн-тесты `tests/test_mermaid_assets.py` и фикстура
+  `tests/fixtures/harness_mermaid_readme.md`: встраивание при `images=False`
+  и `images=True`, побайтовое совпадение `<binary>` с ассетами, XSD и
+  reference integrity, poem-fallback для неизвестного блока и отсутствующего
+  PNG (с восстановлением `<image>` после отката подмены), нормализация
+  CRLF/пробелов, рендер `Book`. Имя теста для `images=True` исправлено.
+- Спарринг (OpenCode Go): первый цикл — Coder `deepseek-v4.1-flash` → `DONE`,
+  Reviewer `minimax-m3.1-flash` → `ACCEPT` (5 minor); второй цикл по двум
+  кодовым minor — Coder `deepseek-v4.1-flash` → `DONE` (1 итерация), Reviewer
+  `minimax-m3.1-flash` → `ACCEPT` (остались только неблокирующие minor).
+- Проверки на `main`: `uv run pytest -q` → `257 passed, 1 skipped`,
+  `uv lock --check` и `git diff --check` чистые. Пересобранная книга
+  `Out/Harness Engenerring - полный курс на русском -Github-justxor.fb2`
+  (2 866 910 байт) проходит `validate_fb2.py` → `VALID` и XSD; содержит 13
+  `<image>`/13 `<binary>` (`image/png`, побайтово равны 12 Mermaid PNG и схеме
+  4), не содержит `flowchart`/`stateDiagram` в `<body>`; 55 внутренних
+  ссылок резолвятся в существующие секции без dangling refs.
+- Визуальная проверка в FBReader выполнена пользователем: результат принят
+  («проверено, хорошо») — схемы отображаются картинками без обрезки и потери
+  читаемости.
+- Остаточные неблокирующие замечания: при отсутствии PNG fallback в poem
+  происходит молча (без записи в warnings) и ловится только
+  `FileNotFoundError` (схема 4 по-прежнему без guard); в тесте `images=True`
+  проверяются счётчики `<image>`/`<binary>` без отдельных assert на текст
+  `<body>` (отсутствие Mermaid-текста подтверждено независимым гейтом для
+  обоих режимов); при изменении Mermaid-исходника в живом README хеш
+  перестанет совпадать — нужно перерисовать изменённые PNG и обновить
+  `mermaid_assets.py`.
