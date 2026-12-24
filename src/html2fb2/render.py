@@ -6,7 +6,10 @@ import base64
 import hashlib
 import unicodedata
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import date
+from functools import lru_cache
+from pathlib import Path
 
 from lxml import etree
 
@@ -188,6 +191,85 @@ def _split_sections(blocks: list[Block]) -> list[tuple[str | None, list[Block]]]
     return sections
 
 
+def _has_section_anchors(blocks: Sequence[Block]) -> bool:
+    return any(
+        isinstance(block, SectionHeading) and block.anchor is not None
+        for block in blocks
+    )
+
+
+def _split_anchored_sections(
+    blocks: list[Block],
+) -> list[tuple[SectionHeading | None, list[Block]]]:
+    sections: list[tuple[SectionHeading | None, list[Block]]] = []
+    heading: SectionHeading | None = None
+    content: list[Block] = []
+    for block in blocks:
+        if isinstance(block, SectionHeading) and block.level <= 2:
+            if content or (heading is not None and heading.anchor is not None):
+                sections.append((heading, content))
+            heading = block
+            content = []
+        else:
+            content.append(block)
+    if content or (heading is not None and heading.anchor is not None):
+        sections.append((heading, content))
+    return sections
+
+
+@dataclass(slots=True)
+class _SectionNode:
+    heading: SectionHeading | None
+    level: int
+    intro: list[Block] = field(default_factory=list)
+    children: list["_SectionNode"] = field(default_factory=list)
+
+
+def _build_anchored_node(
+    blocks: Sequence[Block],
+    *,
+    heading: SectionHeading | None,
+    level: int,
+) -> _SectionNode:
+    root = _SectionNode(heading=heading, level=level)
+    stack = [root]
+    for block in blocks:
+        if isinstance(block, SectionHeading) and block.level > level:
+            node = _SectionNode(heading=block, level=block.level)
+            while len(stack) > 1 and stack[-1].level >= block.level:
+                stack.pop()
+            stack[-1].children.append(node)
+            stack.append(node)
+        else:
+            stack[-1].intro.append(block)
+    return root
+
+
+def _render_node_section(parent: etree._Element, node: _SectionNode) -> None:
+    section = etree.SubElement(parent, _qn("section"))
+    if node.heading is not None and node.heading.anchor:
+        section.set("id", node.heading.anchor)
+    if node.heading is not None:
+        title = etree.SubElement(section, _qn("title"))
+        etree.SubElement(title, _qn("p")).text = node.heading.text
+    _render_node_content(section, node)
+
+
+def _render_node_content(section: etree._Element, node: _SectionNode) -> None:
+    if node.children:
+        if node.intro:
+            intro_section = etree.SubElement(section, _qn("section"))
+            for block in node.intro:
+                _render_block(intro_section, block)
+        for child in node.children:
+            _render_node_section(section, child)
+        return
+    for block in node.intro:
+        _render_block(section, block)
+    if not node.intro and node.heading is not None:
+        etree.SubElement(section, _qn("p"))
+
+
 def _render_list(parent: etree._Element, block: ListBlock, depth: int) -> None:
     for index, item in enumerate(block.items):
         paragraph = etree.SubElement(parent, _qn("p"))
@@ -211,6 +293,8 @@ def _text_width(text: str) -> int:
 
 
 _TABLE_PAD_CHAR = "\u00b7"
+_TABLE_HORIZONTAL = "\u2500"
+_TABLE_VERTICAL = "\u2502"
 
 
 def _pad_text(text: str, width: int) -> str:
@@ -218,8 +302,8 @@ def _pad_text(text: str, width: int) -> str:
     return text + _TABLE_PAD_CHAR * padding
 
 
-_TABLE_SEPARATOR = " | "
-_TABLE_SEP_WIDTH = len(_TABLE_SEPARATOR)
+def _table_rule(widths: Sequence[int], left: str, junction: str, right: str) -> str:
+    return left + junction.join(_TABLE_HORIZONTAL * width for width in widths) + right
 
 
 def _take_width_prefix(word: str, width: int) -> tuple[str, str]:
@@ -305,8 +389,8 @@ def _table_lines(block: TableBlock) -> list[str]:
             max((_text_width(word) for word in text.split()), default=1),
         )
 
-    separator_width = _TABLE_SEP_WIDTH * (column_count - 1)
-    available = max(column_count, settings.TABLE_MAX_WIDTH - separator_width)
+    border_width = column_count + 1
+    available = max(column_count, settings.TABLE_MAX_WIDTH - border_width)
     if sum(natural) <= available:
         widths = natural[:]
     else:
@@ -332,21 +416,25 @@ def _table_lines(block: TableBlock) -> list[str]:
             widths[chosen] += 1
             remaining -= 1
 
-    # Make sure a spanning header/content fits into its columns.
+    # Let spanning headers/content expand within the remaining width budget;
+    # wider text still wraps inside the available span.
     for (row_index, col), cell in cells_by_position.items():
         if cell.colspan <= 1:
             continue
         span = min(cell.colspan, column_count - col)
-        span_width = sum(widths[col : col + span]) + _TABLE_SEP_WIDTH * (span - 1)
+        span_width = sum(widths[col : col + span]) + (span - 1)
         deficit = _text_width(cell_texts[(row_index, col)]) - span_width
-        if deficit > 0:
-            extra, remainder = divmod(deficit, span)
+        expand = min(deficit, max(0, available - sum(widths)))
+        if expand > 0:
+            extra, remainder = divmod(expand, span)
             for offset in range(span):
                 widths[col + offset] += extra
             for offset in range(remainder):
                 widths[col + offset] += 1
 
-    lines: list[str] = []
+    lines: list[str] = [
+        _table_rule(widths, "\u250c", "\u252c", "\u2510"),
+    ]
     for row_index in range(max_row + 1):
         segments: list[tuple[list[str], int]] = []
         col = 0
@@ -357,7 +445,7 @@ def _table_lines(block: TableBlock) -> list[str]:
                 col += 1
                 continue
             span = min(cell.colspan, column_count - col)
-            span_width = sum(widths[col : col + span]) + _TABLE_SEP_WIDTH * (span - 1)
+            span_width = sum(widths[col : col + span]) + (span - 1)
             segments.append(
                 (_wrap_text(cell_texts[(row_index, col)], span_width), span_width)
             )
@@ -365,22 +453,19 @@ def _table_lines(block: TableBlock) -> list[str]:
 
         row_height = max(len(cell_lines) for cell_lines, _ in segments)
         for line_index in range(row_height):
-            parts: list[str] = []
-            for index, (cell_lines, segment_width) in enumerate(segments):
+            cells: list[str] = []
+            for cell_lines, segment_width in segments:
                 text = cell_lines[line_index] if line_index < len(cell_lines) else ""
-                # Keep the last column unpadded so no trailing filler appears.
-                parts.append(
-                    _pad_text(text, segment_width)
-                    if index < len(segments) - 1
-                    else text
-                )
-            lines.append(_TABLE_SEPARATOR.join(parts).rstrip())
+                cells.append(_pad_text(text, segment_width))
+            line = _TABLE_VERTICAL + _TABLE_VERTICAL.join(cells) + _TABLE_VERTICAL
+            lines.append(line.rstrip())
         if row_index == 0 and any(
             cells_by_position[(row_index, col)].header
             for col in range(column_count)
             if (row_index, col) in cells_by_position
         ):
-            lines.append("-+-".join("-" * width for width in widths))
+            lines.append(_table_rule(widths, "\u251c", "\u253c", "\u2524"))
+    lines.append(_table_rule(widths, "\u2514", "\u2534", "\u2518"))
 
     return lines
 
@@ -402,6 +487,110 @@ def _render_image_block(parent: etree._Element, image: Image) -> None:
         etree.SubElement(parent, _qn("p")).text = image.caption
 
 
+#: Target FB2 reader trims even U+00A0 at line start, so leading indents use
+# the same visible filler as tables. shortcut: assumes monospace width of the
+# filler; revisit if the reader renders it narrower than a space.
+_LEADING_PAD = "\u00b7"
+
+
+def _preserve_leading_spaces(line: str) -> str:
+    """Replace only the leading run of ASCII spaces with visible padding.
+
+    FB2 readers strip leading whitespace (U+00A0 included) when rendering,
+    which shifts ASCII/box diagrams to the left. A visible filler keeps the
+    columns aligned; interior and trailing spaces stay untouched.
+    """
+    stripped = line.lstrip(" ")
+    indent = len(line) - len(stripped)
+    return _LEADING_PAD * indent + stripped
+
+
+def _code_poem_stanzas(text: str) -> list[list[str]]:
+    """Group non-empty code lines into poem stanzas split by blank lines.
+
+    Leading and trailing blank lines are dropped (a stanza needs at least one
+    line), and a block with no non-empty lines yields no stanzas.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    stanzas: list[list[str]] = []
+    current: list[str] = []
+    for line in normalized.split("\n"):
+        if line:
+            current.append(_preserve_leading_spaces(line))
+            continue
+        if current:
+            stanzas.append(current)
+            current = []
+    if current:
+        stanzas.append(current)
+    return stanzas
+
+
+def _append_code_poem(
+    parent: etree._Element, stanzas: Sequence[Sequence[str]]
+) -> None:
+    if not stanzas:
+        return
+    poem = etree.SubElement(parent, _qn("poem"))
+    for stanza_lines in stanzas:
+        stanza = etree.SubElement(poem, _qn("stanza"))
+        for line in stanza_lines:
+            verse = etree.SubElement(stanza, _qn("v"))
+            code = etree.SubElement(verse, _qn("code"))
+            code.text = line
+
+
+_ASSETS_DIR = Path(__file__).with_name("assets")
+_DIAGRAM_ASSET = "schema4-run-reliability.png"
+_DIAGRAM_ALT = "Схема 4. Как падает надёжность прогона"
+
+
+@lru_cache(maxsize=None)
+def _asset_bytes(name: str) -> bytes:
+    return (_ASSETS_DIR / name).read_bytes()
+
+
+def _code_block_image(block: CodeBlock) -> Image | None:
+    """Render the book's reliability diagram as the supplied PNG image.
+
+    The FB2 reader collapses runs of spaces, losing the column alignment of
+    space-padded ASCII diagrams. This exact diagram is therefore embedded as a
+    pre-rendered image; all other code blocks keep the text/poem layout.
+    """
+    normalized = block.text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    has_title = "Вероятность успеха всего прогона" in lines
+    has_groups = all(
+        any(line.startswith(f"p = {value} ") for line in lines)
+        for value in ("0,999", "0,99", "0,95", "0,90")
+    )
+    if not (
+        has_title
+        and has_groups
+        and sum(1 for line in lines if line.strip()) == 17
+        and any(line.lstrip().startswith("n=200 ") for line in lines)
+    ):
+        return None
+    return Image(
+        src=f"asset://html2fb2/{_DIAGRAM_ASSET}",
+        alt=_DIAGRAM_ALT,
+        data=_asset_bytes(_DIAGRAM_ASSET),
+        content_type="image/png",
+    )
+
+
+def _apply_block_overrides(blocks: Sequence[Block]) -> list[Block]:
+    result: list[Block] = []
+    for block in blocks:
+        if isinstance(block, CodeBlock):
+            image = _code_block_image(block)
+            if image is not None:
+                result.append(image)
+                continue
+        result.append(block)
+    return result
+
+
 def _render_block(parent: etree._Element, block: Block) -> None:
     if isinstance(block, Image):
         _render_image_block(parent, block)
@@ -415,16 +604,13 @@ def _render_block(parent: etree._Element, block: Block) -> None:
         subtitle = etree.SubElement(parent, _qn("subtitle"))
         _append_inlines(subtitle, block.inlines)
     elif isinstance(block, CodeBlock):
-        paragraph = etree.SubElement(parent, _qn("p"))
-        code = etree.SubElement(paragraph, _qn("code"))
-        code.text = block.text
+        _append_code_poem(parent, _code_poem_stanzas(block.text))
     elif isinstance(block, ListBlock):
         _render_list(parent, block, 0)
     elif isinstance(block, TableBlock):
-        for line in _table_lines(block):
-            paragraph = etree.SubElement(parent, _qn("p"))
-            code = etree.SubElement(paragraph, _qn("code"))
-            code.text = line
+        lines = [_preserve_leading_spaces(line) for line in _table_lines(block)]
+        if lines:
+            _append_code_poem(parent, [lines])
 
 
 _INDENT_ELEMENTS = {
@@ -437,6 +623,8 @@ _INDENT_ELEMENTS = {
     "section",
     "title",
     "annotation",
+    "poem",
+    "stanza",
 }
 
 
@@ -500,7 +688,8 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     """Render an extracted article as an FB2 2.1 XML string."""
     if not article.title.strip():
         raise ConversionError("Нельзя сформировать FB2 без названия статьи")
-    sections = _split_sections(article.blocks)
+    blocks = _apply_block_overrides(article.blocks)
+    sections = _split_sections(blocks)
     if not sections:
         raise ConversionError("В статье нет содержимого для FB2")
 
@@ -530,14 +719,20 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     body = etree.SubElement(root, _qn("body"))
     body_title = etree.SubElement(body, _qn("title"))
     etree.SubElement(body_title, _qn("p")).text = article.title
-    for section_title, blocks in sections:
-        section = etree.SubElement(body, _qn("section"))
-        if section_title is not None:
-            title_element = etree.SubElement(section, _qn("title"))
-            etree.SubElement(title_element, _qn("p")).text = section_title
-        for block in blocks:
-            _render_block(section, block)
-    _append_binaries(root, _collect_binaries([article.blocks]))
+    if _has_section_anchors(blocks):
+        for heading, section_blocks in _split_anchored_sections(blocks):
+            level = heading.level if heading is not None else 2
+            node = _build_anchored_node(section_blocks, heading=heading, level=level)
+            _render_node_section(body, node)
+    else:
+        for section_title, section_blocks in sections:
+            section = etree.SubElement(body, _qn("section"))
+            if section_title is not None:
+                title_element = etree.SubElement(section, _qn("title"))
+                etree.SubElement(title_element, _qn("p")).text = section_title
+            for block in section_blocks:
+                _render_block(section, block)
+    _append_binaries(root, _collect_binaries([blocks]))
 
     return _serialize_fb2(root)
 
@@ -548,6 +743,10 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
         raise ConversionError("Нельзя сформировать FB2 без названия книги")
     if not book.chapters:
         raise ConversionError("В книге нет частей для FB2")
+    chapters = [
+        replace(chapter, blocks=_apply_block_overrides(chapter.blocks))
+        for chapter in book.chapters
+    ]
 
     root = etree.Element(_qn("FictionBook"), nsmap={None: settings.FB2_NS, "xlink": settings.XLINK_NS})
 
@@ -573,7 +772,7 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
     body = etree.SubElement(root, _qn("body"))
     body_title = etree.SubElement(body, _qn("title"))
     etree.SubElement(body_title, _qn("p")).text = book.title
-    for part, chapter in enumerate(book.chapters, 1):
+    for part, chapter in enumerate(chapters, 1):
         section = etree.SubElement(body, _qn("section"))
         section.set("id", _chapter_anchor(part))
         chapter_title = etree.SubElement(section, _qn("title"))
@@ -592,6 +791,17 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
         date_text = ""
         if chapter.published is not None:
             date_text = chapter.published_text or _russian_date_text(chapter.published)
+
+        if _has_section_anchors(chapter.blocks):
+            anchored_blocks: list[Block] = []
+            if date_text:
+                anchored_blocks.append(Paragraph([Text(date_text)]))
+            anchored_blocks.extend(chapter.blocks)
+            anchored_node = _build_anchored_node(
+                anchored_blocks, heading=None, level=1
+            )
+            _render_node_content(section, anchored_node)
+            continue
 
         if not heading_groups:
             if date_text:
@@ -615,7 +825,7 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
             if not blocks:
                 etree.SubElement(nested_section, _qn("p"))
     _append_binaries(
-        root, _collect_binaries([chapter.blocks for chapter in book.chapters])
+        root, _collect_binaries([chapter.blocks for chapter in chapters])
     )
 
     return _serialize_fb2(root)

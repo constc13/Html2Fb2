@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import difflib
+import re
 from datetime import date
 from html import escape as html_escape
 from pathlib import Path
@@ -14,6 +16,7 @@ from html2fb2.convert import (
     extract_article,
     render_fb2,
 )
+from html2fb2.model import Article, CodeBlock, Paragraph, Text
 from html2fb2.settings import (
     FB2_NS,
     NEUTRAL_AUTHOR,
@@ -103,6 +106,49 @@ def normalize_text(text: str) -> str:
     return " ".join(text.split())
 
 
+def restore_leading_pad(line: str) -> str:
+    """Map a leading run of the visible filler U+00B7 back to spaces."""
+    pad = len(line) - len(line.lstrip("\u00b7"))
+    return " " * pad + line[pad:]
+
+
+def restore_line_leading_pads(text: str) -> str:
+    """Same mapping applied to every physical line of a raw text run.
+
+    Pretty-print indentation may precede the filler at a line start, so the
+    run is detected after optional horizontal whitespace.
+    """
+    return re.sub(
+        "(?m)^([ \t]*)(\u00b7+)",
+        lambda match: match.group(1) + " " * len(match.group(2)),
+        text,
+    )
+
+
+def poem_stanzas(poem: etree._Element) -> list[list[str]]:
+    stanzas: list[list[str]] = []
+    for stanza in poem.findall("fb:stanza", NS):
+        lines: list[str] = []
+        for verse in stanza.findall("fb:v", NS):
+            code = verse.find("fb:code", NS)
+            lines.append(
+                code.text or ""
+                if code is not None and len(verse) == 1 and not verse.text and not code.tail
+                else "".join(verse.itertext())
+            )
+        stanzas.append(lines)
+    return stanzas
+
+
+def fb2_poem_lines(root: etree._Element) -> list[str]:
+    return [
+        line
+        for poem in root.xpath(".//fb:poem", namespaces=NS)
+        for stanza in poem_stanzas(poem)
+        for line in stanza
+    ]
+
+
 def fb2_body_block_lines(root: etree._Element) -> list[str]:
     body = root.find("fb:body", NS)
     assert body is not None
@@ -114,14 +160,90 @@ def fb2_body_block_lines(root: etree._Element) -> list[str]:
         section_title = section.find("fb:title", NS)
         if section_title is not None:
             lines.append(normalize_text("".join(section_title.itertext())))
+        code_lines: list[str] = []
+
+        def flush_code_lines() -> None:
+            if code_lines:
+                lines.append(normalize_text(" ".join(code_lines)))
+                code_lines.clear()
+
         for child in section:
             if not isinstance(child.tag, str):
                 continue
-            if etree.QName(child).localname in ("p", "subtitle"):
+            local_name = etree.QName(child).localname
+            if local_name == "empty-line":
+                continue
+            if local_name == "poem":
+                for stanza in poem_stanzas(child):
+                    code_lines.extend(restore_leading_pad(line) for line in stanza)
+                continue
+            if local_name == "p":
+                code = child.find("fb:code", NS)
+                if (
+                    code is not None
+                    and len(child) == 1
+                    and not child.text
+                    and not code.tail
+                ):
+                    code_lines.append(restore_leading_pad(code.text or ""))
+                    continue
+            flush_code_lines()
+            if local_name in ("p", "subtitle"):
                 text = normalize_text("".join(child.itertext()))
                 if text:
                     lines.append(text)
+        flush_code_lines()
     return lines
+
+
+def fb2_code_block_texts(root: etree._Element) -> list[str]:
+    blocks: list[str] = []
+    current: list[str] = []
+
+    def flush() -> None:
+        if current:
+            blocks.append("\n".join(current))
+            current.clear()
+
+    def walk(element: etree._Element) -> None:
+        for child in element:
+            if not isinstance(child.tag, str):
+                continue
+            local_name = etree.QName(child).localname
+            if local_name == "empty-line":
+                if current:
+                    current.append("")
+            elif local_name == "p":
+                code = child.find("fb:code", NS)
+                if (
+                    code is not None
+                    and len(child) == 1
+                    and not child.text
+                    and not code.tail
+                ):
+                    current.append(restore_leading_pad(code.text or ""))
+                else:
+                    flush()
+            elif local_name == "poem":
+                flush()
+                poem_lines: list[str] = []
+                for stanza_index, stanza in enumerate(poem_stanzas(child)):
+                    if stanza_index:
+                        poem_lines.append("")
+                    poem_lines.extend(
+                        restore_leading_pad(line) for line in stanza
+                    )
+                if poem_lines:
+                    blocks.append("\n".join(poem_lines))
+            else:
+                flush()
+                walk(child)
+                if local_name == "section":
+                    flush()
+
+    walk(root)
+    flush()
+    return blocks
 
 
 def validate_against_xsd(xml: str) -> None:
@@ -263,11 +385,14 @@ def test_pytex_fb2_xml_and_metadata(pytex_xml: str, pytex_root) -> None:
 
 
 def test_pytex_preserves_prompt_code_blocks(pytex_root) -> None:
-    code_elements = pytex_root.xpath(".//fb:body//fb:p/fb:code", namespaces=NS)
-    assert [code.text for code in code_elements] == EXPECTED_CODE_BLOCKS
-    assert len(code_elements) == 8
-    for code in code_elements:
-        assert "nominify" not in (code.text or "")
+    code_elements = pytex_root.xpath(".//fb:body//fb:poem//fb:code", namespaces=NS)
+    assert code_elements
+    assert all("\n" not in (code.text or "") for code in code_elements)
+    code_blocks = fb2_code_block_texts(pytex_root)
+    assert code_blocks == EXPECTED_CODE_BLOCKS
+    assert len(code_blocks) == 8
+    for block in code_blocks:
+        assert "nominify" not in block
 
 
 def test_pytex_preserves_prompt_titles_as_subtitles(pytex_root) -> None:
@@ -407,7 +532,9 @@ def test_pytex_text_matches_expected_fixture(pytex_root) -> None:
     )
     expected_full = normalize_text(" ".join(expected))
     actual_full = normalize_text(
-        "".join(pytex_root.xpath("./fb:body//text()", namespaces=NS))
+        restore_line_leading_pads(
+            "".join(pytex_root.xpath("./fb:body//text()", namespaces=NS))
+        )
     )
     assert actual_full == expected_full
     # Intro text is not duplicated in metadata or annotation.
@@ -577,23 +704,30 @@ def test_semantic_article_structure_and_inline_markup(semantic_xml: str, semanti
     assert nested_strong_paragraph.find("fb:strong", namespaces=NS).text == "strong"
 
     second_section = sections[2]
-    code_element = second_section.find("./fb:p/fb:code", namespaces=NS)
-    assert code_element is not None
-    assert code_element.text == 'def deploy():\n    print("go")'
+    second_poems = second_section.findall("fb:poem", namespaces=NS)
+    assert len(second_poems) == 2
+    assert poem_stanzas(second_poems[0]) == [
+        [
+            "def deploy():",
+            "\u00b7\u00b7\u00b7\u00b7print(\"go\")",
+        ]
+    ]
     blockquote_paragraph = second_section.xpath(
         "./fb:p[contains(., 'Цитата с')]", namespaces=NS
     )
     assert len(blockquote_paragraph) == 1
     assert blockquote_paragraph[0].find("fb:emphasis", namespaces=NS).text == "курсивом"
-    table_code_lines = second_section.xpath(
-        "./fb:p/fb:code/text()", namespaces=NS
-    )
-    assert table_code_lines == [
-        'def deploy():\n    print("go")',
-        "Шаг\u00b7\u00b7\u00b7 | Время",
-        "-------+------",
-        "Сборка | 5 мин",
+    assert poem_stanzas(second_poems[1]) == [
+        [
+            "┌──────┬─────┐",
+            "│Шаг\u00b7\u00b7\u00b7│Время│",
+            "├──────┼─────┤",
+            "│Сборка│5 мин│",
+            "└──────┴─────┘",
+        ]
     ]
+    assert second_section.xpath(".//fb:p/fb:code", namespaces=NS) == []
+    assert second_section.xpath(".//fb:empty-line", namespaces=NS) == []
 
 
 def test_semantic_article_excludes_site_chrome(semantic_xml: str, semantic_root) -> None:
@@ -804,13 +938,23 @@ def test_table_spans_and_alignment_render_as_aligned_code_rows() -> None:
     validate_against_xsd(xml)
     root = parse_fb2(xml)
     assert root.xpath("//fb:table", namespaces=NS) == []
-    table_lines = root.xpath("//fb:p/fb:code/text()", namespaces=NS)
+    poems = root.xpath("//fb:poem", namespaces=NS)
+    assert len(poems) == 1
+    assert len(poems[0].findall("fb:stanza", namespaces=NS)) == 1
+    assert root.xpath("//fb:p/fb:code", namespaces=NS) == []
+    assert root.xpath("//fb:poem//fb:empty-line", namespaces=NS) == []
+    table_stanzas = poem_stanzas(poems[0])
+    assert len(table_stanzas) == 1
+    table_lines = table_stanzas[0]
     assert table_lines == [
-        "Indicator | Value",
-        "----+-----+------",
-        "A\u00b7\u00b7 | 1\u00b7\u00b7 | 2",
-        "\u00b7\u00b7\u00b7 | 3\u00b7\u00b7 | 4",
+        "┌────┬────┬─────┐",
+        "│Indicator│Value│",
+        "├────┼────┼─────┤",
+        "│A\u00b7\u00b7\u00b7│1\u00b7\u00b7\u00b7│2\u00b7\u00b7\u00b7\u00b7│",
+        "│\u00b7\u00b7\u00b7\u00b7│3\u00b7\u00b7\u00b7│4\u00b7\u00b7\u00b7\u00b7│",
+        "└────┴────┴─────┘",
     ]
+    assert root.xpath("//fb:poem/fb:stanza/fb:v/fb:code/text()", namespaces=NS) == table_lines
     assert "After table." in "".join(root.xpath("./fb:body//text()", namespaces=NS))
 
 
@@ -833,9 +977,13 @@ def test_wide_table_wraps_cells_to_page_width() -> None:
     xml = render_fb2(article)
     validate_against_xsd(xml)
     root = parse_fb2(xml)
-    lines = root.xpath("//fb:p/fb:code/text()", namespaces=NS)
+    lines = fb2_poem_lines(root)
     assert lines
     assert max(len(line) for line in lines) <= TABLE_MAX_WIDTH
+    assert lines[0].startswith("┌") and lines[0].endswith("┐")
+    assert lines[-1].startswith("└") and lines[-1].endswith("┘")
+    assert any(line.startswith("├") and line.endswith("┤") for line in lines)
+    assert all(" | " not in line and "-+-" not in line for line in lines)
     flattened = " ".join(
         " ".join(line.replace("\u00b7", " ").split()) for line in lines
     )
@@ -867,6 +1015,266 @@ def test_wide_table_wraps_cells_to_page_width() -> None:
     assert len(lines) > 6
 
 
+def test_table_box_borders_with_empty_cells_single_column_and_header_only() -> None:
+    html = (
+        "<html><head><title>Tables</title></head><body><article><h1>Tables</h1>"
+        "<table><tr><th>A</th><th></th></tr><tr><td></td><td>B</td></tr></table>"
+        "<p>Between.</p>"
+        "<table><tr><th>Only</th></tr></table>"
+        "</article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/tables")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    lines = fb2_poem_lines(parse_fb2(xml))
+    assert lines == [
+        "┌─┬─┐",
+        "│A│\u00b7│",
+        "├─┼─┤",
+        "│\u00b7│B│",
+        "└─┴─┘",
+        "┌────┐",
+        "│Only│",
+        "├────┤",
+        "└────┘",
+    ]
+
+
+def test_table_renders_lines_in_one_poem_stanza_without_gaps() -> None:
+    html = (
+        "<html><head><title>Table</title></head><body><article><h1>Table</h1>"
+        "<table>"
+        "<tr><th>Step</th><th>Time</th></tr>"
+        "<tr><td>Build</td><td>5 min</td></tr>"
+        "<tr><td>Test</td><td>2 min</td></tr>"
+        "</table></article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/table")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    poems = root.xpath("//fb:poem", namespaces=NS)
+    assert len(poems) == 1
+    stanzas = poems[0].findall("fb:stanza", namespaces=NS)
+    assert len(stanzas) == 1
+    assert root.xpath("//fb:poem//fb:empty-line", namespaces=NS) == []
+    assert root.xpath("//fb:p/fb:code", namespaces=NS) == []
+    verses = stanzas[0].findall("fb:v", namespaces=NS)
+    assert len(verses) == 6
+    assert [etree.QName(verse[0]).localname for verse in verses] == ["code"] * 6
+    rows = [verse.findtext("fb:code", namespaces=NS) for verse in verses]
+    assert rows == [
+        "┌─────┬─────┐",
+        "│Step\u00b7│Time\u00b7│",
+        "├─────┼─────┤",
+        "│Build│5 min│",
+        "│Test\u00b7│2 min│",
+        "└─────┴─────┘",
+    ]
+
+
+def test_code_block_renders_lines_preserving_whitespace_and_crlf() -> None:
+    source = "  ██░░  \r\n\r\nline 2\t\rthird"
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock(source)],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    section = root.find("./fb:body/fb:section", NS)
+    assert section is not None
+    children = [child for child in section if isinstance(child.tag, str)]
+    assert [etree.QName(child).localname for child in children] == ["poem"]
+    assert root.xpath(".//fb:empty-line", namespaces=NS) == []
+    poems = root.xpath(".//fb:poem", namespaces=NS)
+    assert len(poems) == 1
+    stanzas = poem_stanzas(poems[0])
+    assert stanzas == [
+        ["\u00b7\u00b7██░░  "],
+        ["line 2\t", "third"],
+    ]
+    reconstructed = "\n\n".join(
+        "\n".join(restore_leading_pad(line) for line in stanza)
+        for stanza in stanzas
+    )
+    assert reconstructed == source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def test_single_line_code_block_renders_as_one_poem_line() -> None:
+    source = '    print("ok")'
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock(source)],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    section = root.find("./fb:body/fb:section", NS)
+    assert section is not None
+    children = [child for child in section if isinstance(child.tag, str)]
+    assert [etree.QName(child).localname for child in children] == ["poem"]
+    poems = root.xpath(".//fb:poem", namespaces=NS)
+    assert poem_stanzas(poems[0]) == [[
+        "\u00b7\u00b7\u00b7\u00b7print(\"ok\")",
+    ]]
+    raw = poems[0].xpath(".//fb:v/fb:code/text()", namespaces=NS)
+    assert raw == ["\u00b7\u00b7\u00b7\u00b7print(\"ok\")"]
+    assert restore_leading_pad(raw[0]) == source
+
+
+def test_code_block_blank_line_splits_poem_into_stanzas() -> None:
+    source = "group one\nalso one\n\ngroup two\n\n\nlast"
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock(source)],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    poems = root.xpath(".//fb:poem", namespaces=NS)
+    assert len(poems) == 1
+    assert root.xpath(".//fb:empty-line", namespaces=NS) == []
+    stanzas = poem_stanzas(poems[0])
+    assert stanzas == [
+        ["group one", "also one"],
+        ["group two"],
+        ["last"],
+    ]
+    verse_texts = poems[0].xpath("./fb:stanza/fb:v/fb:code/text()", namespaces=NS)
+    assert "" not in verse_texts
+    reconstructed = "\n\n".join("\n".join(stanza) for stanza in stanzas)
+    assert reconstructed == source.replace("\n\n\n", "\n\n")
+    assert poems[0].xpath("./fb:stanza/fb:v/fb:code", namespaces=NS)
+
+
+def test_code_block_leading_spaces_become_nbsp_and_round_trip() -> None:
+    source = (
+        "Схема\n"
+        "\n"
+        "p=0.01   ████████░░░░░░░░  остаётся 60%\n"
+        "         ░░░░░░░░████████  теряется 30%\n"
+        "  шаг 1    шаг 2    шаг 3"
+    )
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock(source)],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    raw_lines = root.xpath(".//fb:poem/fb:stanza/fb:v/fb:code/text()", namespaces=NS)
+    assert raw_lines == [
+        "Схема",
+        "p=0.01   ████████░░░░░░░░  остаётся 60%",
+        "\u00b7" * 9 + "░░░░░░░░████████  теряется 30%",
+        "\u00b7\u00b7шаг 1    шаг 2    шаг 3",
+    ]
+    reconstructed = "\n\n".join(
+        "\n".join(restore_leading_pad(line) for line in stanza)
+        for stanza in poem_stanzas(root.xpath(".//fb:poem", namespaces=NS)[0])
+    )
+    assert reconstructed == source
+
+
+def test_harness_reliability_diagram_renders_as_embedded_image() -> None:
+    source = load_fixture("harness_schema4_diagram.txt").rstrip("\n")
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock(source)],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert root.xpath(".//fb:poem", namespaces=NS) == []
+    assert source.splitlines()[0] not in "".join(
+        root.xpath("./fb:body//text()", namespaces=NS)
+    )
+    images = root.xpath("./fb:body//fb:image", namespaces=NS)
+    assert len(images) == 1
+    assert images[0].get("alt") == "Схема 4. Как падает надёжность прогона"
+    href = images[0].get(f"{{{XLINK_NS}}}href")
+    assert href is not None and href.startswith("#img-")
+    # The embedded image is the exact supplied diagram asset.
+    asset = (
+        Path(__file__).parents[1]
+        / "src"
+        / "html2fb2"
+        / "assets"
+        / "schema4-run-reliability.png"
+    )
+    assert asset.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    binaries = root.xpath(f"./fb:binary[@id=$id]", namespaces=NS, id=href[1:])
+    assert len(binaries) == 1
+    assert binaries[0].get("content-type") == "image/png"
+    assert base64.b64decode(binaries[0].text or "") == asset.read_bytes()
+
+
+def test_leading_blank_lines_and_empty_code_blocks_emit_nothing() -> None:
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[
+            CodeBlock("\n\n  first\n\nlast\n\n"),
+            CodeBlock("\n\n"),
+            CodeBlock(""),
+            Paragraph([Text("After code.")]),
+        ],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    poems = root.xpath(".//fb:poem", namespaces=NS)
+    assert len(poems) == 1
+    assert poem_stanzas(poems[0]) == [
+        ["\u00b7\u00b7first"],
+        ["last"],
+    ]
+    assert root.xpath(".//fb:empty-line", namespaces=NS) == []
+    assert "After code." in "".join(root.xpath("./fb:body//text()", namespaces=NS))
+
+
 def test_huge_table_spans_are_capped() -> None:
     html = (
         "<html><head><title>Table</title></head><body><article><h1>Table</h1>"
@@ -884,7 +1292,7 @@ def test_huge_table_spans_are_capped() -> None:
 
     xml = render_fb2(article)
     validate_against_xsd(xml)
-    lines = parse_fb2(xml).xpath("//fb:p/fb:code/text()", namespaces=NS)
+    lines = fb2_poem_lines(parse_fb2(xml))
     assert lines
     assert len(lines) <= TABLE_MAX_SPAN + 10
 

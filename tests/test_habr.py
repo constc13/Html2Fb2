@@ -385,9 +385,31 @@ def test_habr_book_conversion_order_metadata_nested_sections_and_xsd(
         "Текст второго раздела первой части.",
     ):
         assert expected in chapter1_text
-    chapter1_code = chapter1.xpath(".//fb:p/fb:code/text()", namespaces=NS)
-    assert "const message = 'Hello World'\n\nmessage.toLowerCase()" in chapter1_code
+    chapter1_code = chapter1.xpath(
+        ".//fb:poem//fb:code/text() | .//fb:p/fb:code/text()", namespaces=NS
+    )
+    assert "const message = 'Hello World'" in chapter1_code
+    assert "message.toLowerCase()" in chapter1_code
+    assert all("\n" not in line for line in chapter1_code)
+    message_poem = next(
+        poem
+        for poem in chapter1.xpath(".//fb:poem", namespaces=NS)
+        if any(
+            (code.text or "") == "const message = 'Hello World'"
+            for code in poem.xpath(".//fb:stanza/fb:v/fb:code", namespaces=NS)
+        )
+    )
+    assert [
+        [code.text for code in stanza.xpath("./fb:v/fb:code", namespaces=NS)]
+        for stanza in message_poem.findall("fb:stanza", namespaces=NS)
+    ] == [
+        ["const message = 'Hello World'"],
+        ["message.toLowerCase()"],
+    ]
+    assert chapter1.xpath(".//fb:empty-line", namespaces=NS) == []
+    assert "├────────┼─────────┤" in chapter1_code
     assert any("Операция" in line and "Результат" in line for line in chapter1_code)
+    assert any("│Сложение│Сумма····│" in line for line in chapter1_code)
     chapter1_subtitles = chapter1.xpath(".//fb:subtitle//text()", namespaces=NS)
     assert "Подзаголовок с кодом" in chapter1_subtitles
     assert "жирный" in chapter1.xpath(".//fb:strong//text()", namespaces=NS)

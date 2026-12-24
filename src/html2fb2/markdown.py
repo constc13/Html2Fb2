@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html import escape as _html_escape
+from urllib.parse import unquote
 
 from html2fb2.text import _normalize_space
 
@@ -18,12 +20,70 @@ _MD_HR_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){
 _MD_QUOTE_RE = re.compile(r"^ {0,3}>[ \t]?(.*)$")
 _MD_LIST_RE = re.compile(r"^([ \t]*)([-+*]|\d+[.)])[ \t]+(.*)$")
 
+_GITHUB_ANCHOR_PREFIX = "gh-"
+_MD_ANCHOR_ATTR = "data-html2fb2-anchor"
+_MD_INTERNAL_LINK_ATTR = "data-html2fb2-internal"
+
 
 def _md_plain_text(text: str) -> str:
     value = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
     value = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", value)
     value = re.sub(r"[`*_~]", "", value)
     return _normalize_space(value)
+
+
+def _github_heading_slug(text: str) -> str:
+    """Return a deterministic GitHub-style heading slug."""
+    value = _md_plain_text(text).lower()
+    chars: list[str] = []
+    for char in value:
+        if char in "-_" or char.isspace():
+            chars.append("-" if char.isspace() else char)
+            continue
+        if unicodedata.category(char)[0] in ("L", "N", "M"):
+            chars.append(char)
+    slug = "".join(chars)
+    return slug or "section"
+
+
+class _HeadingSlugger:
+    def __init__(self) -> None:
+        self._used: set[str] = set()
+
+    def slug(self, text: str) -> str:
+        base = _github_heading_slug(text)
+        candidate = base
+        suffix = 0
+        while candidate in self._used:
+            suffix += 1
+            candidate = f"{base}-{suffix}"
+        self._used.add(candidate)
+        return candidate
+
+
+def _md_fragment_key(href: str) -> str | None:
+    value = href.strip()
+    if len(value) < 2 or not value.startswith("#"):
+        return None
+    return unquote(value[1:])
+
+
+def _md_heading_html(
+    level: int, content_html: str, anchor_id: str, targeted: bool
+) -> str:
+    attrs = (
+        f' {_MD_ANCHOR_ATTR}="{_html_escape(anchor_id)}"'
+        if targeted
+        else ""
+    )
+    return f"<h{level}{attrs}>{content_html}</h{level}>"
+
+
+def _md_has_visible_heading_text(text: str) -> bool:
+    value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    value = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", value)
+    value = re.sub(r"[`*_~]", "", value)
+    return bool(_normalize_space(value))
 
 
 def _md_find_closing(text: str, start: int, marker: str) -> int:
@@ -157,8 +217,14 @@ def _md_inline(text: str, resolver: Callable[[str, str], str | None]) -> str:
                 )
                 resolved = resolver("link", dest)
                 if resolved:
+                    internal = (
+                        f' {_MD_INTERNAL_LINK_ATTR}="1"'
+                        if resolved.startswith("#")
+                        else ""
+                    )
                     result.append(
-                        f'<a href="{_html_escape(resolved)}">{label_html}</a>'
+                        f'<a href="{_html_escape(resolved)}"{internal}>'
+                        f"{label_html}</a>"
                     )
                 else:
                     result.append(label_html)
@@ -277,11 +343,15 @@ class _MarkdownContext:
     resolver: Callable[[str, str], str | None]
     seen_h1: bool = False
     title: str = ""
+    slugger: _HeadingSlugger = field(default_factory=_HeadingSlugger)
+    anchor_prefix: str = _GITHUB_ANCHOR_PREFIX
+    collected_headings: list[tuple[int, str, bool]] | None = None
+    anchor_targets: frozenset[str] = frozenset()
 
 
 def _md_heading(
     level: int, content: str, ctx: _MarkdownContext
-) -> tuple[int, str]:
+) -> tuple[int, str, str, bool]:
     if level == 1:
         if not ctx.seen_h1:
             ctx.seen_h1 = True
@@ -291,7 +361,15 @@ def _md_heading(
             rendered_level = 2
     else:
         rendered_level = level
-    return rendered_level, _md_inline(content, ctx.resolver)
+    slug = ctx.slugger.slug(content)
+    anchor_id = f"{ctx.anchor_prefix}{slug}"
+    if ctx.collected_headings is not None:
+        ctx.collected_headings.append(
+            (rendered_level, slug, _md_has_visible_heading_text(content))
+        )
+    targeted = anchor_id in ctx.anchor_targets
+    content_html = _md_inline(content, ctx.resolver)
+    return rendered_level, content_html, anchor_id, targeted
 
 
 def _md_starts_block(lines: list[str], index: int) -> bool:
@@ -496,8 +574,14 @@ def _md_render_blocks(lines: list[str], ctx: _MarkdownContext) -> str:
         atx = _MD_ATX_RE.match(line)
         if atx is not None:
             level = len(atx.group(1))
-            rendered_level, content_html = _md_heading(level, atx.group(2), ctx)
-            blocks.append(f"<h{rendered_level}>{content_html}</h{rendered_level}>")
+            rendered_level, content_html, anchor_id, targeted = _md_heading(
+                level, atx.group(2), ctx
+            )
+            blocks.append(
+                _md_heading_html(
+                    rendered_level, content_html, anchor_id, targeted
+                )
+            )
             index += 1
             continue
         if (
@@ -509,8 +593,14 @@ def _md_render_blocks(lines: list[str], ctx: _MarkdownContext) -> str:
         ):
             marker = lines[index + 1].strip()[0]
             level = 1 if marker == "=" else 2
-            rendered_level, content_html = _md_heading(level, line.strip(), ctx)
-            blocks.append(f"<h{rendered_level}>{content_html}</h{rendered_level}>")
+            rendered_level, content_html, anchor_id, targeted = _md_heading(
+                level, line.strip(), ctx
+            )
+            blocks.append(
+                _md_heading_html(
+                    rendered_level, content_html, anchor_id, targeted
+                )
+            )
             index += 2
             continue
         if _MD_HR_RE.match(line):
@@ -568,15 +658,63 @@ def _md_render_blocks(lines: list[str], ctx: _MarkdownContext) -> str:
     return "\n".join(blocks)
 
 
+@dataclass(frozen=True, slots=True)
+class _MarkdownAnalysis:
+    anchor_prefix: str
+    anchors: dict[str, str]
+    target_anchors: frozenset[str]
+
+
+def _analyze_markdown(
+    markdown: str, *, anchor_prefix: str = _GITHUB_ANCHOR_PREFIX
+) -> _MarkdownAnalysis:
+    normalized = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    requested: set[str] = set()
+
+    def collect(kind: str, href: str) -> str | None:
+        if kind == "link":
+            fragment = _md_fragment_key(href)
+            if fragment:
+                requested.add(fragment)
+        return None
+
+    ctx = _MarkdownContext(
+        resolver=collect,
+        collected_headings=[],
+        anchor_prefix=anchor_prefix,
+    )
+    _md_render_blocks(normalized.split("\n"), ctx)
+    anchors: dict[str, str] = {}
+    for rendered_level, slug, visible in ctx.collected_headings or []:
+        if rendered_level == 1 or not visible:
+            continue
+        anchors.setdefault(slug, f"{anchor_prefix}{slug}")
+    target_anchors = frozenset(
+        anchor_id for slug, anchor_id in anchors.items() if slug in requested
+    )
+    return _MarkdownAnalysis(
+        anchor_prefix=anchor_prefix,
+        anchors=anchors,
+        target_anchors=target_anchors,
+    )
+
+
 def _markdown_to_html(
     markdown: str,
     *,
     fallback_title: str,
     author: str,
     resolver: Callable[[str, str], str | None],
+    analysis: _MarkdownAnalysis | None = None,
 ) -> tuple[str, str]:
     normalized = markdown.replace("\r\n", "\n").replace("\r", "\n")
-    ctx = _MarkdownContext(resolver=resolver)
+    if analysis is None:
+        analysis = _analyze_markdown(normalized)
+    ctx = _MarkdownContext(
+        resolver=resolver,
+        anchor_prefix=analysis.anchor_prefix,
+        anchor_targets=analysis.target_anchors,
+    )
     body = _md_render_blocks(normalized.split("\n"), ctx)
     title = ctx.title
     if not ctx.seen_h1 or not title:
