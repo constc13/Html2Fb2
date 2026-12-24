@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-24
-- **Статус:** in-progress
+- **Статус:** done
 - **Remote:** `constc13/Html2Fb2`
 - **Основание:** в книге `Harness Engenerring - полный курс на русском -Github-justxor.fb2` оглавление конвертировано обычным текстом без переходов
 - **База на момент планирования:** `main` (`ab126b2`)
@@ -72,3 +72,26 @@
 - GitHub slugging имеет Unicode- и duplicate-края; результат нужно проверять против fixtures и текущих 44 якорей README, не только против ASCII `#section-two`.
 - h3 target требует секционного вложения, а не только добавления id: важно сохранить XSD-валидность и порядок текста.
 - Внешний README может измениться между планированием и live-smoke; тесты не должны зависеть от сети.
+
+## Результат
+
+- Реализовано в PR #17 (squash-мерж `1a26378` в `main`): добавлен
+  GitHub-compatible slugger с учётом Unicode, пунктуации и повторов в
+  `markdown.py`; `_resolve_markdown_href` в `crawl.py` разрешает только
+  same-document фрагменты, реально присутствующие среди заголовков; anchor и
+  уровень заголовка проходят через `html_blocks.py`/`model.py` до `render.py`,
+  где целевые `<section>` получают уникальные ID с префиксом документа
+  (`gh-…`); h3+ оформляются вложенными секциями только при наличии локального
+  перехода; неизвестные фрагменты не превращаются в ссылки.
+- Офлайн-регрессии в `tests/test_github_adapter.py` и
+  `tests/fixtures/github_readme.md` покрывают кириллицу, numeric slug,
+  повторяющиеся заголовки, h3-цель, отсутствие dangling refs и сохранение
+  внешних ссылок; прежнее утверждение «внутренних href нет» заменено на
+  проверку соответствия `#…` существующим `<section id>`.
+- Проверки: `uv run pytest -q` → 250 passed, 1 skipped; CI `tests` и `posix`
+  зелёные; `uv lock --check`, `git diff --check` чистые; XSD и reference
+  validation проходят.
+- Пересобранная книга `Out/Harness Engenerring - полный курс на русском
+  -Github-justxor.fb2`: 55 внутренних `xlink:href="#…"` и 59 `<section id>`,
+  dangling refs нет.
+- Habr/generic HTML без новых флагов сохраняют прежнее поведение.
