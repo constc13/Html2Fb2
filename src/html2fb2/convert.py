@@ -25,99 +25,27 @@ from lxml import etree
 
 from html2fb2 import __version__
 
-FB2_NS = "http://www.gribuser.ru/xml/fictionbook/2.0"
-XLINK_NS = "http://www.w3.org/1999/xlink"
-
-NEUTRAL_AUTHOR = "Аноним"
-DEFAULT_GENRE = "comp_programming"
-DEFAULT_LANG = "ru"
-DEFAULT_TIMEOUT = 30.0
-CRAWL_MAX_DEPTH = 2
-CRAWL_MAX_DOCUMENTS = 30
-CRAWL_MIN_DELAY = 1.0
-CRAWL_MAX_PAGE_BYTES = 5 * 1024 * 1024
-CRAWL_MAX_TOTAL_BYTES = 50 * 1024 * 1024
-CRAWL_MAX_REDIRECTS = 5
-GITHUB_API_MAX_METADATA_BYTES = 1024 * 1024
-IMAGE_MAX_COUNT = 50
-IMAGE_MAX_BYTES = 3 * 1024 * 1024
-IMAGE_MAX_TOTAL_BYTES = 30 * 1024 * 1024
-# External CDN hosts are skipped unless explicitly listed here or passed
-# with --image-host.
-IMAGE_EXTERNAL_ALLOWLIST: frozenset[str] = frozenset()
-IMAGE_ALLOWED_TYPES = frozenset({"image/jpeg", "image/png", "image/gif"})
-IMAGE_GENERIC_MIME_TYPES = frozenset(
-    {
-        "",
-        "application/octet-stream",
-        "binary/octet-stream",
-        "application/binary",
-        "application/x-octet-stream",
-    }
-)
-IMAGE_HOSTS_BY_SITE = {
-    "habr": frozenset(
-        {
-            "habr.com",
-            "www.habr.com",
-            "habrastorage.org",
-            "*.habrastorage.org",
-            "i.habr.com",
-        }
-    ),
-    "github": frozenset({"raw.githubusercontent.com", "github.com", "www.github.com"}),
-}
-HABR_PAGE_HOSTS = frozenset({"habr.com", "www.habr.com"})
-GITHUB_PAGE_HOSTS = IMAGE_HOSTS_BY_SITE["github"]
-GITHUB_API_HOSTS = frozenset({"api.github.com"})
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 html2fb2/0.1"
+from html2fb2 import settings
+from html2fb2.errors import (
+    ConversionError,
+    CrawlLimitError,
+    ExtractionError,
+    FetchError,
+    OutputError,
+    SourceError,
+    _CrossHostRedirectError,
 )
 
-RU_MONTHS = {
-    "января": 1,
-    "февраля": 2,
-    "марта": 3,
-    "апреля": 4,
-    "мая": 5,
-    "июня": 6,
-    "июля": 7,
-    "августа": 8,
-    "сентября": 9,
-    "октября": 10,
-    "ноября": 11,
-    "декабря": 12,
-}
-RU_MONTH_NAMES = {number: name for name, number in RU_MONTHS.items()}
+# Facade re-exports used by tests (read-only snapshots; live values live in settings).
+FB2_NS = settings.FB2_NS
+XLINK_NS = settings.XLINK_NS
+NEUTRAL_AUTHOR = settings.NEUTRAL_AUTHOR
+TABLE_MAX_SPAN = settings.TABLE_MAX_SPAN
+TABLE_MAX_WIDTH = settings.TABLE_MAX_WIDTH
+IMAGE_MAX_BYTES = settings.IMAGE_MAX_BYTES
+GITHUB_API_MAX_METADATA_BYTES = settings.GITHUB_API_MAX_METADATA_BYTES
+HABR_PAGE_HOSTS = settings.HABR_PAGE_HOSTS
 
-
-class ConversionError(Exception):
-    """Base error for all conversion failures."""
-
-
-class SourceError(ConversionError):
-    """The source (.url file, path, or URL) is invalid."""
-
-
-class FetchError(ConversionError):
-    """The remote page could not be downloaded."""
-
-
-class ExtractionError(ConversionError):
-    """The article content could not be extracted from HTML."""
-
-
-class OutputError(ConversionError):
-    """The FB2 file could not be written."""
-
-
-class CrawlLimitError(ConversionError):
-    """A crawl limit (documents or bytes) was exceeded."""
-
-
-class _CrossHostRedirectError(FetchError):
-    """A crawl request was redirected outside the allowed host set."""
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +161,7 @@ def read_url_file(path: str | Path) -> str:
 def _fetch_html_document(
     url: str,
     *,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float = settings.DEFAULT_TIMEOUT,
     client: httpx.Client | None = None,
 ) -> tuple[str, str]:
     """Download an HTML page and return (html, final_url)."""
@@ -245,7 +173,7 @@ def _fetch_html_document(
         )
 
     headers = {
-        "User-Agent": USER_AGENT,
+        "User-Agent": settings.USER_AGENT,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "ru,en;q=0.8",
     }
@@ -307,7 +235,7 @@ class _FetchedHtml(str):
 def fetch_html(
     url: str,
     *,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float = settings.DEFAULT_TIMEOUT,
     client: httpx.Client | None = None,
 ) -> str:
     """Download an HTML page with timeout and HTTP status checks."""
@@ -525,7 +453,7 @@ class Book:
 
 
 _RU_DATE_RE = re.compile(
-    r"(\d{1,2})\s+(" + "|".join(RU_MONTHS) + r")\s+(\d{4})",
+    r"(\d{1,2})\s+(" + "|".join(settings.RU_MONTHS) + r")\s+(\d{4})",
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
@@ -546,7 +474,7 @@ def _parse_date_text(text: str) -> date | None:
         try:
             return date(
                 int(match.group(3)),
-                RU_MONTHS[match.group(2).lower()],
+                settings.RU_MONTHS[match.group(2).lower()],
                 int(match.group(1)),
             )
         except ValueError:
@@ -561,7 +489,7 @@ def _parse_date_text(text: str) -> date | None:
 
 
 def _russian_date_text(value: date) -> str:
-    return f"{value.day} {RU_MONTH_NAMES[value.month]} {value.year}"
+    return f"{value.day} {settings.RU_MONTH_NAMES[value.month]} {value.year}"
 
 
 def _normalize_space(text: str) -> str:
@@ -1197,7 +1125,7 @@ def _int_attr(tag: Tag, name: str) -> int:
         return 1
     if value <= 0:
         return 1
-    return min(value, TABLE_MAX_SPAN)
+    return min(value, settings.TABLE_MAX_SPAN)
 
 
 def _extract_table(
@@ -1472,7 +1400,7 @@ def _detect_language(soup: BeautifulSoup) -> str:
         token = re.split(r"[-_]", candidate.strip())[0].lower() if candidate else ""
         if re.fullmatch(r"[a-z]{2,3}", token):
             return token
-    return DEFAULT_LANG
+    return settings.DEFAULT_LANG
 
 
 def _find_author_generic(soup: BeautifulSoup, root: Tag) -> str:
@@ -1893,7 +1821,7 @@ def _extract_habr_article(
         published=published,
         published_text=published_text,
         lang=_detect_language(soup),
-        genre=DEFAULT_GENRE,
+        genre=settings.DEFAULT_GENRE,
         source_url=base_url,
         annotation=_find_annotation_generic(soup),
         blocks=blocks,
@@ -2494,7 +2422,7 @@ def _build_book(
         if author and author not in authors:
             authors.append(author)
     if not authors:
-        authors.append(NEUTRAL_AUTHOR)
+        authors.append(settings.NEUTRAL_AUTHOR)
 
     # A remote source points to the first canonical page; a local file keeps
     # its own src-url even when the book starts from another part.
@@ -2506,8 +2434,8 @@ def _build_book(
     return Book(
         title=_book_title_from_chapter_title(first.title),
         authors=authors,
-        lang=first.lang or DEFAULT_LANG,
-        genre=first.genre or DEFAULT_GENRE,
+        lang=first.lang or settings.DEFAULT_LANG,
+        genre=first.genre or settings.DEFAULT_GENRE,
         source_url=source_url,
         chapters=chapters,
     )
@@ -2568,7 +2496,7 @@ def _extract_generic_article(
         published=published,
         published_text=published_text,
         lang=lang,
-        genre=DEFAULT_GENRE,
+        genre=settings.DEFAULT_GENRE,
         source_url=base_url,
         annotation=annotation,
         blocks=blocks,
@@ -2735,7 +2663,7 @@ def _extract_tilda_article(soup: BeautifulSoup, source_url: str) -> Article:
         published=published,
         published_text=published_text,
         lang=lang,
-        genre=DEFAULT_GENRE,
+        genre=settings.DEFAULT_GENRE,
         source_url=base_url,
         annotation=annotation,
         blocks=blocks,
@@ -2781,7 +2709,7 @@ def extract_article(
 
 
 def _qn(tag: str) -> str:
-    return f"{{{FB2_NS}}}{tag}"
+    return f"{{{settings.FB2_NS}}}{tag}"
 
 
 def _normalize_image_url(url: str) -> str:
@@ -2879,7 +2807,7 @@ def _append_inlines(
         elif isinstance(node, Image):
             if node.data is not None and node.content_type:
                 image = etree.SubElement(parent, _qn("image"))
-                image.set(f"{{{XLINK_NS}}}href", f"#{_image_binary_id(node)}")
+                image.set(f"{{{settings.XLINK_NS}}}href", f"#{_image_binary_id(node)}")
                 if node.alt:
                     image.set("alt", node.alt)
             elif node.alt or node.caption:
@@ -2904,7 +2832,7 @@ def _append_inlines(
             _append_inlines(child, node.children)
         elif isinstance(node, Link):
             link = etree.SubElement(parent, _qn("a"))
-            link.set(f"{{{XLINK_NS}}}href", node.href)
+            link.set(f"{{{settings.XLINK_NS}}}href", node.href)
             _append_inlines(link, node.children)
 
 
@@ -2917,7 +2845,7 @@ def _add_author(parent: etree._Element, author: str) -> None:
             etree.SubElement(author_element, _qn("middle-name")).text = " ".join(parts[1:-1])
         etree.SubElement(author_element, _qn("last-name")).text = parts[-1]
     else:
-        etree.SubElement(author_element, _qn("nickname")).text = parts[0] if parts else NEUTRAL_AUTHOR
+        etree.SubElement(author_element, _qn("nickname")).text = parts[0] if parts else settings.NEUTRAL_AUTHOR
 
 
 def _split_sections(blocks: list[Block]) -> list[tuple[str | None, list[Block]]]:
@@ -2977,8 +2905,6 @@ def _pad_text(text: str, width: int) -> str:
     return text + _TABLE_PAD_CHAR * padding
 
 
-TABLE_MAX_WIDTH = 92
-TABLE_MAX_SPAN = 100
 _TABLE_SEPARATOR = " | "
 _TABLE_SEP_WIDTH = len(_TABLE_SEPARATOR)
 
@@ -3067,7 +2993,7 @@ def _table_lines(block: TableBlock) -> list[str]:
         )
 
     separator_width = _TABLE_SEP_WIDTH * (column_count - 1)
-    available = max(column_count, TABLE_MAX_WIDTH - separator_width)
+    available = max(column_count, settings.TABLE_MAX_WIDTH - separator_width)
     if sum(natural) <= available:
         widths = natural[:]
     else:
@@ -3150,7 +3076,7 @@ def _render_image_block(parent: etree._Element, image: Image) -> None:
     if image.data is not None and image.content_type:
         paragraph = etree.SubElement(parent, _qn("p"))
         element = etree.SubElement(paragraph, _qn("image"))
-        element.set(f"{{{XLINK_NS}}}href", f"#{_image_binary_id(image)}")
+        element.set(f"{{{settings.XLINK_NS}}}href", f"#{_image_binary_id(image)}")
         if image.alt:
             element.set("alt", image.alt)
         if image.caption:
@@ -3265,12 +3191,12 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     if not sections:
         raise ConversionError("В статье нет содержимого для FB2")
 
-    root = etree.Element(_qn("FictionBook"), nsmap={None: FB2_NS, "xlink": XLINK_NS})
+    root = etree.Element(_qn("FictionBook"), nsmap={None: settings.FB2_NS, "xlink": settings.XLINK_NS})
 
     description = etree.SubElement(root, _qn("description"))
     title_info = etree.SubElement(description, _qn("title-info"))
-    etree.SubElement(title_info, _qn("genre")).text = article.genre or DEFAULT_GENRE
-    _add_author(title_info, article.author.strip() or NEUTRAL_AUTHOR)
+    etree.SubElement(title_info, _qn("genre")).text = article.genre or settings.DEFAULT_GENRE
+    _add_author(title_info, article.author.strip() or settings.NEUTRAL_AUTHOR)
     etree.SubElement(title_info, _qn("book-title")).text = article.title
     if article.annotation:
         annotation = etree.SubElement(title_info, _qn("annotation"))
@@ -3279,7 +3205,7 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
         title_date = etree.SubElement(title_info, _qn("date"))
         title_date.set("value", article.published.isoformat())
         title_date.text = article.published_text or _russian_date_text(article.published)
-    etree.SubElement(title_info, _qn("lang")).text = article.lang or DEFAULT_LANG
+    etree.SubElement(title_info, _qn("lang")).text = article.lang or settings.DEFAULT_LANG
 
     _add_document_info(
         description,
@@ -3310,19 +3236,19 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
     if not book.chapters:
         raise ConversionError("В книге нет частей для FB2")
 
-    root = etree.Element(_qn("FictionBook"), nsmap={None: FB2_NS, "xlink": XLINK_NS})
+    root = etree.Element(_qn("FictionBook"), nsmap={None: settings.FB2_NS, "xlink": settings.XLINK_NS})
 
     description = etree.SubElement(root, _qn("description"))
     title_info = etree.SubElement(description, _qn("title-info"))
-    etree.SubElement(title_info, _qn("genre")).text = book.genre or DEFAULT_GENRE
+    etree.SubElement(title_info, _qn("genre")).text = book.genre or settings.DEFAULT_GENRE
     authors = [author.strip() for author in book.authors if author.strip()]
     if not authors:
-        authors = [NEUTRAL_AUTHOR]
+        authors = [settings.NEUTRAL_AUTHOR]
     for author in authors:
         author_element = etree.SubElement(title_info, _qn("author"))
         etree.SubElement(author_element, _qn("nickname")).text = author
     etree.SubElement(title_info, _qn("book-title")).text = book.title
-    etree.SubElement(title_info, _qn("lang")).text = book.lang or DEFAULT_LANG
+    etree.SubElement(title_info, _qn("lang")).text = book.lang or settings.DEFAULT_LANG
 
     _add_document_info(
         description,
@@ -4107,8 +4033,8 @@ class _CrawlSession:
         last = self._last_request.get(host)
         if last is not None:
             elapsed = now - last
-            if elapsed < CRAWL_MIN_DELAY:
-                self._sleep_for(CRAWL_MIN_DELAY - elapsed)
+            if elapsed < settings.CRAWL_MIN_DELAY:
+                self._sleep_for(settings.CRAWL_MIN_DELAY - elapsed)
                 now = self._now()
         self._last_request[host] = now
 
@@ -4158,7 +4084,7 @@ class _CrawlSession:
                             f"Не удалось загрузить {display_url}: "
                             "редирект без заголовка Location"
                         )
-                    if redirects >= CRAWL_MAX_REDIRECTS:
+                    if redirects >= settings.CRAWL_MAX_REDIRECTS:
                         raise FetchError(
                             f"Не удалось загрузить {display_url}: "
                             "слишком много редиректов"
@@ -4180,7 +4106,7 @@ class _CrawlSession:
     ) -> tuple[str, str] | None:
         display_url = _display_url(url)
         headers = {
-            "User-Agent": USER_AGENT,
+            "User-Agent": settings.USER_AGENT,
             "Accept": accept,
             "Accept-Language": "ru,en;q=0.8",
         }
@@ -4204,17 +4130,17 @@ class _CrawlSession:
                 page_bytes = 0
                 for chunk in response.iter_bytes():
                     page_bytes += len(chunk)
-                    if page_bytes > CRAWL_MAX_PAGE_BYTES:
+                    if page_bytes > settings.CRAWL_MAX_PAGE_BYTES:
                         raise CrawlLimitError(
                             "Превышен лимит размера страницы "
-                            f"({CRAWL_MAX_PAGE_BYTES // (1024 * 1024)} MiB): "
+                            f"({settings.CRAWL_MAX_PAGE_BYTES // (1024 * 1024)} MiB): "
                             f"{display_url}"
                         )
                     self.total_bytes += len(chunk)
-                    if self.total_bytes > CRAWL_MAX_TOTAL_BYTES:
+                    if self.total_bytes > settings.CRAWL_MAX_TOTAL_BYTES:
                         raise CrawlLimitError(
                             "Превышен суммарный лимит HTML/Markdown-байтов обхода "
-                            f"({CRAWL_MAX_TOTAL_BYTES // (1024 * 1024)} MiB)"
+                            f"({settings.CRAWL_MAX_TOTAL_BYTES // (1024 * 1024)} MiB)"
                         )
                     chunks.append(chunk)
                 raw = b"".join(chunks)
@@ -4259,7 +4185,7 @@ class _CrawlSession:
     ) -> tuple[bytes, str]:
         display_url = _display_url(url)
         headers = {
-            "User-Agent": USER_AGENT,
+            "User-Agent": settings.USER_AGENT,
             "Accept": accept,
             "Accept-Language": "ru,en;q=0.8",
         }
@@ -4557,7 +4483,7 @@ def _discover_github_readme(
             doc.raw_url,
             accept=accept,
             optional=True,
-            allowed_hosts=GITHUB_PAGE_HOSTS,
+            allowed_hosts=settings.GITHUB_PAGE_HOSTS,
         )
         if result is not None:
             return ref, "README.md", result[0]
@@ -4567,8 +4493,8 @@ def _discover_github_readme(
         metadata_raw, _ = session.fetch_bytes(
             api_url,
             accept="application/vnd.github+json",
-            allowed_hosts=GITHUB_API_HOSTS,
-            max_bytes=GITHUB_API_MAX_METADATA_BYTES,
+            allowed_hosts=settings.GITHUB_API_HOSTS,
+            max_bytes=settings.GITHUB_API_MAX_METADATA_BYTES,
         )
     except _CrossHostRedirectError:
         raise
@@ -4607,7 +4533,7 @@ def _discover_github_readme(
     result = session.fetch_text(
         doc.raw_url,
         accept=accept,
-        allowed_hosts=GITHUB_PAGE_HOSTS,
+        allowed_hosts=settings.GITHUB_PAGE_HOSTS,
     )
     assert result is not None
     return ref, path, result[0]
@@ -4625,8 +4551,8 @@ def _unavailable_article(
         author="",
         published=None,
         published_text="",
-        lang=DEFAULT_LANG,
-        genre=DEFAULT_GENRE,
+        lang=settings.DEFAULT_LANG,
+        genre=settings.DEFAULT_GENRE,
         source_url=display_url,
         annotation=None,
         blocks=[
@@ -4650,13 +4576,13 @@ def _collection_book(
         if author and author not in authors:
             authors.append(author)
     if not authors:
-        authors.append(NEUTRAL_AUTHOR)
+        authors.append(settings.NEUTRAL_AUTHOR)
     first = chapters[0]
     return Book(
         title=title or first.title,
         authors=authors,
-        lang=lang or first.lang or DEFAULT_LANG,
-        genre=genre or first.genre or DEFAULT_GENRE,
+        lang=lang or first.lang or settings.DEFAULT_LANG,
+        genre=genre or first.genre or settings.DEFAULT_GENRE,
         source_url=source_url,
         chapters=chapters,
     )
@@ -4723,7 +4649,7 @@ def _convert_github(
                     fetched = session.fetch_text(
                         doc.raw_url,
                         accept="text/markdown,text/plain;q=0.9,*/*;q=0.5",
-                        allowed_hosts=GITHUB_PAGE_HOSTS,
+                        allowed_hosts=settings.GITHUB_PAGE_HOSTS,
                     )
                     assert fetched is not None
                     markdown = fetched[0]
@@ -4762,16 +4688,16 @@ def _convert_github(
                 )
                 continue
             articles.append(article)
-            if depth >= CRAWL_MAX_DEPTH:
+            if depth >= settings.CRAWL_MAX_DEPTH:
                 continue
             for link in _iter_block_links(article.blocks):
                 target_path = _parse_github_doc_link(link.href, repo, ref)
                 if target_path is None or target_path in scheduled:
                     continue
-                if len(scheduled) >= CRAWL_MAX_DOCUMENTS:
+                if len(scheduled) >= settings.CRAWL_MAX_DOCUMENTS:
                     raise CrawlLimitError(
                         "Превышен лимит документов обхода "
-                        f"({CRAWL_MAX_DOCUMENTS})"
+                        f"({settings.CRAWL_MAX_DOCUMENTS})"
                     )
                 scheduled.add(target_path)
                 queue.append(
@@ -4811,7 +4737,6 @@ class _ImageTooLarge(Exception):
     pass
 
 
-_IMAGE_MIME_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg"}
 
 
 def _sniff_image_type(data: bytes) -> str | None:
@@ -4884,7 +4809,7 @@ def _fetch_image_bytes(
 ) -> tuple[bytes, str]:
     current = url
     headers = {
-        "User-Agent": USER_AGENT,
+        "User-Agent": settings.USER_AGENT,
         "Accept": "image/jpeg,image/png,image/gif,image/*;q=0.5,*/*;q=0.2",
     }
     for _redirect in range(6):
@@ -4926,9 +4851,9 @@ def _fetch_image_bytes(
                     .strip()
                     .lower()
                 )
-                content_type = _IMAGE_MIME_ALIASES.get(content_type, content_type)
-                is_generic_mime = content_type in IMAGE_GENERIC_MIME_TYPES
-                if not is_generic_mime and content_type not in IMAGE_ALLOWED_TYPES:
+                content_type = settings._IMAGE_MIME_ALIASES.get(content_type, content_type)
+                is_generic_mime = content_type in settings.IMAGE_GENERIC_MIME_TYPES
+                if not is_generic_mime and content_type not in settings.IMAGE_ALLOWED_TYPES:
                     raise _ImageSkip(
                         f"неподдерживаемый тип {content_type or 'не указан'}"
                     )
@@ -4966,12 +4891,12 @@ def _image_hosts_for_article(
         host = (urlsplit(source_url).hostname or "").lower()
     except ValueError:
         host = ""
-    hosts = set(IMAGE_EXTERNAL_ALLOWLIST)
+    hosts = set(settings.IMAGE_EXTERNAL_ALLOWLIST)
     hosts.update(extra_hosts)
     if host in ("habr.com", "www.habr.com"):
-        hosts.update(IMAGE_HOSTS_BY_SITE["habr"])
+        hosts.update(settings.IMAGE_HOSTS_BY_SITE["habr"])
     elif host in ("github.com", "www.github.com", "raw.githubusercontent.com"):
-        hosts.update(IMAGE_HOSTS_BY_SITE["github"])
+        hosts.update(settings.IMAGE_HOSTS_BY_SITE["github"])
     elif host:
         hosts.add(host)
     return frozenset(hosts)
@@ -5021,23 +4946,23 @@ def _resolve_image(
         return replace(image, data=data, content_type=content_type)
     if budget.exhausted:
         return image
-    if budget.count >= IMAGE_MAX_COUNT:
+    if budget.count >= settings.IMAGE_MAX_COUNT:
         budget.exhausted = True
         ctx.warnings.append(
-            f"Исчерпан лимит изображений ({IMAGE_MAX_COUNT}), "
+            f"Исчерпан лимит изображений ({settings.IMAGE_MAX_COUNT}), "
             "дальнейшие изображения пропущены"
         )
         return image
-    remaining = IMAGE_MAX_TOTAL_BYTES - budget.total_bytes
+    remaining = settings.IMAGE_MAX_TOTAL_BYTES - budget.total_bytes
     if remaining <= 0:
         budget.exhausted = True
         ctx.warnings.append(
             "Исчерпан общий лимит размера изображений "
-            f"({IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
+            f"({settings.IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
             "дальнейшие изображения пропущены"
         )
         return image
-    limit = min(IMAGE_MAX_BYTES, remaining)
+    limit = min(settings.IMAGE_MAX_BYTES, remaining)
     try:
         data, content_type = _fetch_image_bytes(
             ctx.client,
@@ -5048,31 +4973,31 @@ def _resolve_image(
             session=ctx.session,
         )
     except _ImageTooLarge:
-        if remaining < IMAGE_MAX_BYTES:
+        if remaining < settings.IMAGE_MAX_BYTES:
             budget.exhausted = True
             budget.cache[key] = None
             ctx.warnings.append(
                 "Исчерпан общий лимит размера изображений "
-                f"({IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
+                f"({settings.IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
                 "дальнейшие изображения пропущены"
             )
             return image
         budget.cache[key] = None
         ctx.warnings.append(
             f"Пропущено изображение {display}: превышен лимит "
-            f"{IMAGE_MAX_BYTES // (1024 * 1024)} MiB"
+            f"{settings.IMAGE_MAX_BYTES // (1024 * 1024)} MiB"
         )
         return image
     except _ImageSkip as exc:
         budget.cache[key] = None
         ctx.warnings.append(f"Пропущено изображение {display}: {exc}")
         return image
-    if budget.total_bytes + len(data) > IMAGE_MAX_TOTAL_BYTES:
+    if budget.total_bytes + len(data) > settings.IMAGE_MAX_TOTAL_BYTES:
         budget.exhausted = True
         budget.cache[key] = None
         ctx.warnings.append(
             "Исчерпан общий лимит размера изображений "
-            f"({IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
+            f"({settings.IMAGE_MAX_TOTAL_BYTES // (1024 * 1024)} MiB), "
             "дальнейшие изображения пропущены"
         )
         return image
@@ -5196,7 +5121,7 @@ def _convert_habr_crawl(
                 fetched = session.fetch_text(
                     seed_url,
                     accept="text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-                    allowed_hosts=HABR_PAGE_HOSTS,
+                    allowed_hosts=settings.HABR_PAGE_HOSTS,
                 )
                 assert fetched is not None
                 html, final_url = fetched
@@ -5255,7 +5180,7 @@ def _convert_habr_crawl(
                             "text/html,application/xhtml+xml;"
                             "q=0.9,*/*;q=0.8"
                         ),
-                        allowed_hosts=HABR_PAGE_HOSTS,
+                        allowed_hosts=settings.HABR_PAGE_HOSTS,
                     )
                     assert fetched is not None
                     html, final_url = fetched
@@ -5273,7 +5198,7 @@ def _convert_habr_crawl(
                     )
                     continue
             chapters.append(article)
-            if depth >= CRAWL_MAX_DEPTH:
+            if depth >= settings.CRAWL_MAX_DEPTH:
                 continue
             for link in _iter_block_links(article.blocks):
                 ref = _parse_habr_article_url(link.href)
@@ -5284,10 +5209,10 @@ def _convert_habr_crawl(
                 key = _article_key(ref.blog, ref.article_id)
                 if key in scheduled:
                     continue
-                if len(scheduled) >= CRAWL_MAX_DOCUMENTS:
+                if len(scheduled) >= settings.CRAWL_MAX_DOCUMENTS:
                     raise CrawlLimitError(
                         "Превышен лимит документов обхода "
-                        f"({CRAWL_MAX_DOCUMENTS})"
+                        f"({settings.CRAWL_MAX_DOCUMENTS})"
                     )
                 scheduled.add(key)
                 queue.append((ref.canonical_url, depth + 1, None))
@@ -5390,7 +5315,7 @@ def convert_source(
     source: str | Path,
     *,
     client: httpx.Client | None = None,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float = settings.DEFAULT_TIMEOUT,
     crawl: bool = False,
     images: bool = False,
     image_hosts: Sequence[str] | None = None,
@@ -5478,7 +5403,7 @@ def html_to_fb2(
     source: str | Path,
     *,
     client: httpx.Client | None = None,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float = settings.DEFAULT_TIMEOUT,
     crawl: bool = False,
     images: bool = False,
     image_hosts: Sequence[str] | None = None,
@@ -5505,7 +5430,7 @@ def save_fb2(
     output: str | Path | None = None,
     *,
     client: httpx.Client | None = None,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float = settings.DEFAULT_TIMEOUT,
     out_dir: str | Path = "Out",
     crawl: bool = False,
     images: bool = False,
