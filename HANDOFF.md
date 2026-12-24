@@ -1,9 +1,11 @@
 # HANDOFF — Html2Fb2
 
 - **Дата:** 2026-12-24
-- **Ветка:** `main` (handoff доставлен отдельной веткой `docs/handoff-0019-0020`)
-- **Последний коммит:** см. `git log -1` (закрытие планов 0019/0020, PR #18/#19)
-- **Рабочее дерево:** чистое
+- **Ветка:** `main` (handoff доставлен отдельной веткой `docs/handoff-0021`)
+- **Последний коммит:** см. `git log -1` (обновление handoff после планов 0019/0020, PR #20)
+- **Рабочее дерево:** на `main` чистое; параллельно в ветке
+  `feat/embed-mermaid-diagrams` идёт работа по плану 0021 (незакоммиченная
+  реализация в рабочем дереве этой ветки)
 - **Пуш:** выполнен; `main` синхронизирован с `origin/main`
 
 ## Выполнено
@@ -27,7 +29,10 @@ README discovery через GitHub API, табличные изображени�
 проверен этим коммитом; `0019` (внутренние ссылки оглавления GitHub README
 в FB2) и `0020` (отображение code blocks и таблиц в FB2, схема 4 картинкой)
 реализованы и слиты PR #17 (`1a26378`), закрыты `done` в PR #18/#19;
-0010–0020 отмечены `done`.
+0010–0020 отмечены `done`. План `0021` (отрисовка всех 12 Mermaid-диаграмм
+Harness_ru встроенными PNG) закоммичен в `feat/embed-mermaid-diagrams`
+(`99b38a2`), реализация прошла спарринг Coder→Reviewer (`ACCEPT`), но остаётся
+`in-progress` до визуальной проверки в FBReader и закрытия minor-замечаний.
 
 Итоговое поведение сборщика Habr-серий (`src/html2fb2/convert.py`):
 
@@ -122,6 +127,28 @@ README discovery через GitHub API, табличные изображени�
   схлопывает серии внутренних пробелов, из-за чего столбцы текстовой
   псевдографики разъезжаются. Остальные code blocks сохраняют poem-вывод.
 
+План 0021 (in-progress, ветка `feat/embed-mermaid-diagrams`, не слит в `main`):
+
+- Запрос пользователя: «во всех подобных случаях отрисовывать» и вставить
+  исходную картинку из источника вместо текстового flowchart (схемы 3 и 5,
+  затем все 12 Mermaid-блоков README Harness_ru) отдельной веткой проекта.
+- Решение: 12 точных Mermaid-блоков (11 `flowchart` + 1 `stateDiagram-v2`)
+  одноразово отрисованы в PNG (`@mermaid-js/mermaid-cli`, тёмная тема, scale 2)
+  и committed как `src/html2fb2/assets/mermaid/<sha256>.png` (~1,69 МБ);
+  реестр `src/html2fb2/mermaid_assets.py` связывает SHA-256 нормализованного
+  Mermaid-текста с файлом и `alt`; `render.py::_mermaid_image` подключается к
+  `_apply_block_overrides`, схема 4 сохранена, неизвестный Mermaid остаётся
+  poem-текстом. Конвертация офлайн, без новых зависимостей.
+- Спарринг: Coder `opencode-go/deepseek-v4.1-flash` → `DONE`; Reviewer
+  `opencode-go/minimax-m3.1-flash` → `ACCEPT` (5 minor). CODE_GATE:
+  `uv run pytest -q` → 256 passed, 1 skipped; `uv lock --check`, `git diff
+  --check` чистые; пересобранная книга Harness_ru (2 866 910 байт) — 13
+  `<image>`/13 `<binary>`, все PNG побайтово равны ассетам, Mermaid-код в
+  `<body>` отсутствует, 55 якорей без dangling, `validate_fb2.py` → `VALID`;
+  PNG схем 3 и 5 осмотрены напрямую (полные, без UI).
+- Не сделано: визуальная проверка в FBReader (план остаётся `in-progress`),
+  коммит реализации и PR; 3 minor-фикса из ревью (см. «Остаточные замечания»).
+
 ## Ключевые файлы
 
 - `src/html2fb2/convert.py` — фасад и пайплайн (~465 строк): `save_fb2`,
@@ -145,17 +172,26 @@ README discovery через GitHub API, табличные изображени�
   локальные fixtures.
 - `src/html2fb2/assets/schema4-run-reliability.png` — встроенная картинка
   для схемы 4 (побайтово совпадает с образцом пользователя).
+- Ветка `feat/embed-mermaid-diagrams` (план 0021): `src/html2fb2/mermaid_assets.py`,
+  `src/html2fb2/assets/mermaid/*.png` (12), `tests/test_mermaid_assets.py`,
+  `tests/fixtures/harness_mermaid_readme.md` — пока не закоммичены.
 - `plans/0004-review-remediations.md` … `plans/0020-fb2-codeblock-layout.md` —
   планы 0004–0020 со статусом `done` и разделами «Результат»;
+  `plans/0021-render-mermaid-diagrams.md` — `in-progress` (ветка 0021);
   `plans/0003-karmannaya-kniga-typescript.md` — критерий про список частей
   уточнён.
 
 ## Проверки
 
-- `uv run pytest -q` → `250 passed, 1 skipped` (полностью офлайн, Windows;
-  полный suite на Linux не выполняется — `test_resolve_output_path_directory_with_trailing_separator`
-  ждёт Windows-разделитель; CI-job `posix` поэтому запускает только
-  `tests/test_fb_skill_scripts.py` → `14 passed`)
+- На `main` (`47afdff`): `uv run pytest -q` → `250 passed, 1 skipped`; CI
+  `tests` + `posix` зелёные (run `51516320340`); `validate_fb2.py` → `VALID`.
+- На ветке плана 0021 (`feat/embed-mermaid-diagrams`): `uv run pytest -q` →
+  `256 passed, 1 skipped`; `uv lock --check`, `git diff --check` чистые;
+  `validate_fb2.py` → `VALID` (13 `<image>`/13 `<binary>`, 55 якорей).
+- Офлайн-проверки на Windows; полный suite на Linux не выполняется —
+  `test_resolve_output_path_directory_with_trailing_separator` ждёт
+  Windows-разделитель; CI-job `posix` поэтому запускает только
+  `tests/test_fb_skill_scripts.py` → `14 passed`.
 - Живые проверки плана 0016: `html2fb2 <Habr 1076594> --images` → 2 `<binary>`,
   `validate_fb2.py` → `VALID`; `html2fb2 https://github.com/justxor/Harness_ru
   --crawl --images` → `VALID` (пропущенные SVG/внешние — warnings в stderr).
@@ -242,6 +278,9 @@ README discovery через GitHub API, табличные изображени�
   `opencode-go/minimax-m3.1-flash` → раунд 1 `CHANGES_REQUESTED` (blocker:
   дедуп изменил тип ошибки декодирования), раунд 2 `ACCEPT` (4 minor,
   не блокируют).
+- План 0021: Coder `opencode-go/deepseek-v4.1-flash`, 1 итерация → `DONE`;
+  Reviewer `opencode-go/minimax-m3.1-flash` → `ACCEPT` (5 minor; визуальная
+  проверка в FBReader и мелкие фиксы вынесены в follow-up).
 
 ## Остаточные замечания / follow-up
 
@@ -263,6 +302,24 @@ README discovery через GitHub API, табличные изображени�
   исходном README замена перестанет срабатывать и блок вернётся к poem-выводу
   (потребуется обновить asset/сигнатуру). Ведущий `U+00B7` в других code
   blocks виден как отдельный символ в читалках, не схлопывающих пробелы.
+- Follow-ups плана 0021 (minor из ревью): визуальная проверка 12 PNG в
+  FBReader (особенно схем 2, 3, 5, 14 — широкие/высокие диаграммы при
+  масштабировании могут стать мелкими); переименовать
+  `test_harness_mermaid_readme_embeds_without_images_flag` → `..._with_images_flag`;
+  добавить guard на отсутствующий файл PNG в `_mermaid_image` (сейчас
+  `FileNotFoundError` при записи в реестре без файла, покрывается тестом);
+  при изменении Mermaid в живом README перерисовывать изменившиеся PNG и
+  обновлять `mermaid_assets.py`.
+
+## Среда
+
+- Глобальные скиллы OpenCode (`C:\Users\Const\.config\opencode\skills`, 16
+  скиллов / 60 файлов) забэкаплены побайтово в
+  `C:\Users\Const\.config\opencode\skills_backup_20261224_121126`.
+- OpenCode CLI и desktop обновлены до `v2.6.7` (`@opencode/cli` в
+  `C:\ai\opencode\npm`, desktop `C:\AI\opencode\desktop`, Rune CLI
+  `2.6.7-x64-28499b3e75ea`); установщик `v2.6.3` в
+  `C:\ai\opencode\updater\pending\` не применялся и может быть удалён.
 
 ## Как продолжить
 
