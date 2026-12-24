@@ -395,14 +395,16 @@ class _CrawlSession:
                 yield response
                 return
 
-    def fetch_text(
+    def _fetch_raw(
         self,
         url: str,
         *,
-        accept: str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        accept: str,
+        allowed_hosts: frozenset[str] | None,
         optional: bool = False,
-        allowed_hosts: frozenset[str] | None = None,
-    ) -> tuple[str, str] | None:
+        max_bytes: int | None = None,
+        count_in_budget: bool = False,
+    ) -> tuple[bytes, str, str | None] | None:
         display_url = _display_url(url)
         headers = {
             "User-Agent": settings.USER_AGENT,
@@ -427,28 +429,37 @@ class _CrawlSession:
                     )
                 chunks: list[bytes] = []
                 page_bytes = 0
+                total = 0
                 for chunk in response.iter_bytes():
-                    page_bytes += len(chunk)
-                    if page_bytes > settings.CRAWL_MAX_PAGE_BYTES:
-                        raise CrawlLimitError(
-                            "Превышен лимит размера страницы "
-                            f"({settings.CRAWL_MAX_PAGE_BYTES // (1024 * 1024)} MiB): "
-                            f"{display_url}"
-                        )
-                    self.total_bytes += len(chunk)
-                    if self.total_bytes > settings.CRAWL_MAX_TOTAL_BYTES:
-                        raise CrawlLimitError(
-                            "Превышен суммарный лимит HTML/Markdown-байтов обхода "
-                            f"({settings.CRAWL_MAX_TOTAL_BYTES // (1024 * 1024)} MiB)"
-                        )
+                    if count_in_budget:
+                        page_bytes += len(chunk)
+                        if page_bytes > settings.CRAWL_MAX_PAGE_BYTES:
+                            raise CrawlLimitError(
+                                "Превышен лимит размера страницы "
+                                f"({settings.CRAWL_MAX_PAGE_BYTES // (1024 * 1024)} MiB): "
+                                f"{display_url}"
+                            )
+                        self.total_bytes += len(chunk)
+                        if self.total_bytes > settings.CRAWL_MAX_TOTAL_BYTES:
+                            raise CrawlLimitError(
+                                "Превышен суммарный лимит HTML/Markdown-байтов обхода "
+                                f"({settings.CRAWL_MAX_TOTAL_BYTES // (1024 * 1024)} MiB)"
+                            )
+                    else:
+                        total += len(chunk)
+                        # API metadata has its own limit and is not counted in the
+                        # HTML/Markdown crawl byte budget.
+                        assert max_bytes is not None
+                        if total > max_bytes:
+                            raise FetchError(
+                                "Превышен лимит метаданных GitHub API "
+                                f"({max_bytes // (1024 * 1024)} MiB): {display_url}"
+                            )
                     chunks.append(chunk)
                 raw = b"".join(chunks)
                 encoding = response.encoding
-                try:
-                    text = raw.decode(encoding) if encoding else _decode_url_bytes(raw)
-                except (LookupError, UnicodeDecodeError):
-                    text = _decode_url_bytes(raw)
                 final_url = _display_url(str(response.url))
+                return raw, final_url, encoding
         except (CrawlLimitError, _CrossHostRedirectError):
             raise
         except httpx.TimeoutException as exc:
@@ -468,7 +479,31 @@ class _CrawlSession:
             raise FetchError(
                 f"Не удалось загрузить {display_url}: {_display_url(str(exc))}"
             ) from exc
+
+    def fetch_text(
+        self,
+        url: str,
+        *,
+        accept: str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        optional: bool = False,
+        allowed_hosts: frozenset[str] | None = None,
+    ) -> tuple[str, str] | None:
+        result = self._fetch_raw(
+            url,
+            accept=accept,
+            allowed_hosts=allowed_hosts,
+            optional=optional,
+            count_in_budget=True,
+        )
+        if result is None:
+            return None
+        raw, final_url, encoding = result
+        try:
+            text = raw.decode(encoding) if encoding else _decode_url_bytes(raw)
+        except (LookupError, UnicodeDecodeError):
+            text = _decode_url_bytes(raw)
         if not text.strip():
+            display_url = _display_url(url)
             raise FetchError(
                 f"Не удалось загрузить {display_url}: получен пустой документ"
             )
@@ -482,53 +517,13 @@ class _CrawlSession:
         allowed_hosts: frozenset[str] | None,
         max_bytes: int,
     ) -> tuple[bytes, str]:
-        display_url = _display_url(url)
-        headers = {
-            "User-Agent": settings.USER_AGENT,
-            "Accept": accept,
-            "Accept-Language": "ru,en;q=0.8",
-        }
-        try:
-            with self._stream_with_redirects(
-                url,
-                headers=headers,
-                allowed_hosts=allowed_hosts,
-                display_url=display_url,
-            ) as response:
-                status = response.status_code
-                if not (200 <= status < 300):
-                    reason = f" {response.reason_phrase}" if response.reason_phrase else ""
-                    raise FetchError(
-                        f"Не удалось загрузить {display_url}: сервер вернул "
-                        f"HTTP {status}{reason}"
-                    )
-                chunks: list[bytes] = []
-                total = 0
-                # API metadata has its own limit and is not counted in the
-                # HTML/Markdown crawl byte budget.
-                for chunk in response.iter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise FetchError(
-                            "Превышен лимит метаданных GitHub API "
-                            f"({max_bytes // (1024 * 1024)} MiB): {display_url}"
-                        )
-                    chunks.append(chunk)
-                return b"".join(chunks), _display_url(str(response.url))
-        except httpx.TimeoutException as exc:
-            raise FetchError(
-                f"Не удалось загрузить {display_url}: превышен таймаут "
-                f"({self.timeout:g} с)"
-            ) from exc
-        except httpx.InvalidURL as exc:
-            raise FetchError(
-                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
-            ) from exc
-        except (UnicodeError, ValueError) as exc:
-            raise FetchError(
-                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise FetchError(
-                f"Не удалось загрузить {display_url}: {_display_url(str(exc))}"
-            ) from exc
+        result = self._fetch_raw(
+            url,
+            accept=accept,
+            allowed_hosts=allowed_hosts,
+            max_bytes=max_bytes,
+            count_in_budget=False,
+        )
+        assert result is not None
+        raw, final_url, _encoding = result
+        return raw, final_url
