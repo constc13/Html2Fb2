@@ -1,81 +1,18 @@
-"""HTML → FB2 conversion."""
+"""HTML → FB2 conversion facade and top-level pipeline."""
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import os
-import posixpath
 import re
 import tempfile
-import time
-import unicodedata
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
-from datetime import date
-from html import escape as _html_escape
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
-from urllib.parse import SplitResult, parse_qs, quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
-from bs4 import BeautifulSoup, Comment, NavigableString, Tag
-from lxml import etree
-
-from html2fb2 import __version__
 
 from html2fb2 import settings
-from html2fb2.errors import (
-    ConversionError,
-    CrawlLimitError,
-    ExtractionError,
-    FetchError,
-    OutputError,
-    SourceError,
-    _CrossHostRedirectError,
-)
-from html2fb2.fetch import (
-    _CrawlSession,
-    _display_url,
-    _fetch_html_with_final_url,
-    _host_allowed,
-    _load_source_html,
-    _use_client,
-    fetch_html,
-    is_http_url,
-    read_url_file,
-)
-from html2fb2.model import (
-    Article,
-    Block,
-    Book,
-    ChapterLink,
-    CodeBlock,
-    Emphasis,
-    Image,
-    Inline,
-    InlineCode,
-    Link,
-    ListBlock,
-    ListItem,
-    Paragraph,
-    SectionHeading,
-    Strike,
-    Strong,
-    Sub,
-    Subtitle,
-    Sup,
-    TableBlock,
-    TableCell,
-    TableRow,
-    Text,
-    _INLINE_WRAPPERS,
-)
-from html2fb2.images import (
-    _normalize_image_hosts,
-    _process_images,
-)
 from html2fb2.crawl import (
     ConversionResult,
     _GITHUB_ADAPTER,
@@ -83,42 +20,51 @@ from html2fb2.crawl import (
     _convert_github,
     _convert_habr_crawl,
     _detect_adapter,
-    _iter_inline_links,
     _parse_github_repo_url,
 )
-from html2fb2.markdown import _markdown_to_html
+from html2fb2.errors import (
+    ConversionError,
+    CrawlLimitError,
+    ExtractionError,
+    FetchError,
+    OutputError,
+    SourceError,
+)
 from html2fb2.extract import (
     _ChapterIndex,
     _article_key,
     _book_title_from_chapter_title,
-    _chapter_anchor,
     _check_chapter_matches,
     _clean_chapter_blocks,
-    _iter_inline_links,
     _missing_parts,
     _parse_habr_article_url,
-    _parse_habr_bare_article_id,
     _parse_part_title,
     _raise_part_gap,
     _same_heading_text,
     extract_article,
 )
-from html2fb2.render import (
-    render_book_fb2,
-    render_fb2,
+from html2fb2.fetch import (
+    _CrawlSession,
+    _display_url,
+    _fetch_html_with_final_url,
+    _load_source_html,
+    fetch_html,
+    is_http_url,
+    read_url_file,
 )
-from html2fb2.text import (
-    _clean_published_text,
-    _element_raw_text,
-    _element_text,
-    _inline_plain_text,
-    _normalize_author,
-    _normalize_space,
-    _parse_date_text,
-    _russian_date_text,
+from html2fb2.images import _normalize_image_hosts, _process_images
+from html2fb2.model import (
+    Article,
+    Book,
+    ChapterLink,
+    Paragraph,
+    TableBlock,
+    Text,
 )
+from html2fb2.render import render_book_fb2, render_fb2
 
-# Facade re-exports used by tests (read-only snapshots; live values live in settings).
+# Facade re-exports used by tests and the CLI (read-only snapshots; live values
+# are read dynamically from settings by the implementation modules).
 FB2_NS = settings.FB2_NS
 XLINK_NS = settings.XLINK_NS
 NEUTRAL_AUTHOR = settings.NEUTRAL_AUTHOR
@@ -127,13 +73,6 @@ TABLE_MAX_WIDTH = settings.TABLE_MAX_WIDTH
 IMAGE_MAX_BYTES = settings.IMAGE_MAX_BYTES
 GITHUB_API_MAX_METADATA_BYTES = settings.GITHUB_API_MAX_METADATA_BYTES
 HABR_PAGE_HOSTS = settings.HABR_PAGE_HOSTS
-
-
-
-# ---------------------------------------------------------------------------
-# Source loading
-
-
 
 
 def _build_book(
