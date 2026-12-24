@@ -32,3 +32,4 @@
 | 0016 | [Расширение источников: обход Habr, GitHub README и изображения](0016-source-expansion.md) | done |
 | 0017 | [Устранение follow-up'ов 0016: redirect'ы, README discovery, таблицы](0017-source-expansion-followups.md) | done |
 | 0018 | [Декомпозиция convert.py и дедуп fetch-циклов](0018-convert-decomposition.md) | done |
+| 0019 | [Внутренние ссылки оглавления GitHub README в FB2](0019-github-readme-toc.md) | in-progress |
