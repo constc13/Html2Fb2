@@ -165,12 +165,55 @@ def test_github_readme_structures_links_and_mermaid() -> None:
     assert "За пределы" in body_text
     # Mermaid is preserved as a code block, never executed.
     code_blocks = root.xpath(".//fb:p/fb:code/text()", namespaces=NS)
-    assert any("graph TD" in block and "A --> B" in block for block in code_blocks)
+    assert all("\n" not in block for block in code_blocks)
+    assert "graph TD" in code_blocks
+    assert "  A --> B" in code_blocks
+    assert "def deploy():" in code_blocks
+    assert '    return "ok"' in code_blocks
     # Without --images no image nodes, no binaries, and no media requests.
     assert root.xpath(".//fb:binary", namespaces=NS) == []
     assert root.xpath(".//fb:image", namespaces=NS) == []
     assert records == [f"{RAW}/README.md"]
     assert any("за пределы репозитория" in warning for warning in result.warnings)
+
+
+def test_github_readme_diagram_codeblock_renders_line_by_line() -> None:
+    expected = [
+        "Схема 4. Как падает надёжность прогона",
+        "",
+        "p=0.01   ████████░░░░░░░░  остаётся 60%",
+        "p=0.05   ██████░░░░░░░░░░  остаётся 40%",
+        "         ░░░░░░░░████████  теряется 30%",
+        "  шаг 1    шаг 2    шаг 3",
+    ]
+    records: list[str] = []
+    with make_client(github_handler(records, {})) as client:
+        result = convert_source(REPO_URL, client=client)
+    validate_against_xsd(result.xml)
+    root = parse_fb2(result.xml)
+    paragraphs = root.xpath(".//fb:p[fb:code]", namespaces=NS)
+    first = next(
+        paragraph
+        for paragraph in paragraphs
+        if paragraph.find("fb:code", namespaces=NS).text == expected[0]
+    )
+    parent = first.getparent()
+    assert parent is not None
+    start = parent.index(first)
+    rendered: list[str] = []
+    for child in list(parent)[start : start + len(expected)]:
+        if not isinstance(child.tag, str):
+            continue
+        if etree.QName(child).localname == "empty-line":
+            rendered.append("")
+            continue
+        code = child.find("fb:code", namespaces=NS)
+        assert code is not None
+        assert len(child) == 1
+        rendered.append(code.text or "")
+    assert rendered == expected
+    assert all("\n" not in line for line in rendered)
+    assert records == [f"{RAW}/README.md"]
 
 
 def test_github_readme_toc_anchors_resolve_to_unique_sections() -> None:

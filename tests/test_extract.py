@@ -14,6 +14,7 @@ from html2fb2.convert import (
     extract_article,
     render_fb2,
 )
+from html2fb2.model import Article, CodeBlock
 from html2fb2.settings import (
     FB2_NS,
     NEUTRAL_AUTHOR,
@@ -114,14 +115,75 @@ def fb2_body_block_lines(root: etree._Element) -> list[str]:
         section_title = section.find("fb:title", NS)
         if section_title is not None:
             lines.append(normalize_text("".join(section_title.itertext())))
+        code_lines: list[str] = []
+
+        def flush_code_lines() -> None:
+            if code_lines:
+                lines.append(normalize_text(" ".join(code_lines)))
+                code_lines.clear()
+
         for child in section:
             if not isinstance(child.tag, str):
                 continue
-            if etree.QName(child).localname in ("p", "subtitle"):
+            local_name = etree.QName(child).localname
+            if local_name == "empty-line":
+                continue
+            if local_name == "p":
+                code = child.find("fb:code", NS)
+                if (
+                    code is not None
+                    and len(child) == 1
+                    and not child.text
+                    and not code.tail
+                ):
+                    code_lines.append(code.text or "")
+                    continue
+            flush_code_lines()
+            if local_name in ("p", "subtitle"):
                 text = normalize_text("".join(child.itertext()))
                 if text:
                     lines.append(text)
+        flush_code_lines()
     return lines
+
+
+def fb2_code_block_texts(root: etree._Element) -> list[str]:
+    blocks: list[str] = []
+    current: list[str] = []
+
+    def flush() -> None:
+        if current:
+            blocks.append("\n".join(current))
+            current.clear()
+
+    def walk(element: etree._Element) -> None:
+        for child in element:
+            if not isinstance(child.tag, str):
+                continue
+            local_name = etree.QName(child).localname
+            if local_name == "empty-line":
+                if current:
+                    current.append("")
+            elif local_name == "p":
+                code = child.find("fb:code", NS)
+                if (
+                    code is not None
+                    and len(child) == 1
+                    and not child.text
+                    and not code.tail
+                ):
+                    current.append(code.text or "")
+                else:
+                    flush()
+            else:
+                flush()
+                walk(child)
+                if local_name == "section":
+                    flush()
+
+    walk(root)
+    flush()
+    return blocks
 
 
 def validate_against_xsd(xml: str) -> None:
@@ -264,10 +326,12 @@ def test_pytex_fb2_xml_and_metadata(pytex_xml: str, pytex_root) -> None:
 
 def test_pytex_preserves_prompt_code_blocks(pytex_root) -> None:
     code_elements = pytex_root.xpath(".//fb:body//fb:p/fb:code", namespaces=NS)
-    assert [code.text for code in code_elements] == EXPECTED_CODE_BLOCKS
-    assert len(code_elements) == 8
-    for code in code_elements:
-        assert "nominify" not in (code.text or "")
+    assert all("\n" not in (code.text or "") for code in code_elements)
+    code_blocks = fb2_code_block_texts(pytex_root)
+    assert code_blocks == EXPECTED_CODE_BLOCKS
+    assert len(code_blocks) == 8
+    for block in code_blocks:
+        assert "nominify" not in block
 
 
 def test_pytex_preserves_prompt_titles_as_subtitles(pytex_root) -> None:
@@ -579,20 +643,23 @@ def test_semantic_article_structure_and_inline_markup(semantic_xml: str, semanti
     second_section = sections[2]
     code_element = second_section.find("./fb:p/fb:code", namespaces=NS)
     assert code_element is not None
-    assert code_element.text == 'def deploy():\n    print("go")'
+    assert code_element.text == "def deploy():"
     blockquote_paragraph = second_section.xpath(
         "./fb:p[contains(., 'Цитата с')]", namespaces=NS
     )
     assert len(blockquote_paragraph) == 1
     assert blockquote_paragraph[0].find("fb:emphasis", namespaces=NS).text == "курсивом"
-    table_code_lines = second_section.xpath(
+    section_code_lines = second_section.xpath(
         "./fb:p/fb:code/text()", namespaces=NS
     )
-    assert table_code_lines == [
-        'def deploy():\n    print("go")',
-        "Шаг\u00b7\u00b7\u00b7 | Время",
-        "-------+------",
-        "Сборка | 5 мин",
+    assert section_code_lines == [
+        "def deploy():",
+        '    print("go")',
+        "┌──────┬─────┐",
+        "│Шаг\u00b7\u00b7\u00b7│Время│",
+        "├──────┼─────┤",
+        "│Сборка│5 мин│",
+        "└──────┴─────┘",
     ]
 
 
@@ -806,10 +873,12 @@ def test_table_spans_and_alignment_render_as_aligned_code_rows() -> None:
     assert root.xpath("//fb:table", namespaces=NS) == []
     table_lines = root.xpath("//fb:p/fb:code/text()", namespaces=NS)
     assert table_lines == [
-        "Indicator | Value",
-        "----+-----+------",
-        "A\u00b7\u00b7 | 1\u00b7\u00b7 | 2",
-        "\u00b7\u00b7\u00b7 | 3\u00b7\u00b7 | 4",
+        "┌────┬────┬─────┐",
+        "│Indicator│Value│",
+        "├────┼────┼─────┤",
+        "│A\u00b7\u00b7\u00b7│1\u00b7\u00b7\u00b7│2\u00b7\u00b7\u00b7\u00b7│",
+        "│\u00b7\u00b7\u00b7\u00b7│3\u00b7\u00b7\u00b7│4\u00b7\u00b7\u00b7\u00b7│",
+        "└────┴────┴─────┘",
     ]
     assert "After table." in "".join(root.xpath("./fb:body//text()", namespaces=NS))
 
@@ -836,6 +905,10 @@ def test_wide_table_wraps_cells_to_page_width() -> None:
     lines = root.xpath("//fb:p/fb:code/text()", namespaces=NS)
     assert lines
     assert max(len(line) for line in lines) <= TABLE_MAX_WIDTH
+    assert lines[0].startswith("┌") and lines[0].endswith("┐")
+    assert lines[-1].startswith("└") and lines[-1].endswith("┘")
+    assert any(line.startswith("├") and line.endswith("┤") for line in lines)
+    assert all(" | " not in line and "-+-" not in line for line in lines)
     flattened = " ".join(
         " ".join(line.replace("\u00b7", " ").split()) for line in lines
     )
@@ -865,6 +938,86 @@ def test_wide_table_wraps_cells_to_page_width() -> None:
     ):
         assert fragment in flattened
     assert len(lines) > 6
+
+
+def test_table_box_borders_with_empty_cells_single_column_and_header_only() -> None:
+    html = (
+        "<html><head><title>Tables</title></head><body><article><h1>Tables</h1>"
+        "<table><tr><th>A</th><th></th></tr><tr><td></td><td>B</td></tr></table>"
+        "<p>Between.</p>"
+        "<table><tr><th>Only</th></tr></table>"
+        "</article></body></html>"
+    )
+    article = extract_article(html, "https://example.com/tables")
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    lines = parse_fb2(xml).xpath("//fb:p/fb:code/text()", namespaces=NS)
+    assert lines == [
+        "┌─┬─┐",
+        "│A│\u00b7│",
+        "├─┼─┤",
+        "│\u00b7│B│",
+        "└─┴─┘",
+        "┌────┐",
+        "│Only│",
+        "├────┤",
+        "└────┘",
+    ]
+
+
+def test_code_block_renders_lines_preserving_whitespace_and_crlf() -> None:
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock("  ██░░  \r\n\r\nline 2\t\rthird")],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    section = root.find("./fb:body/fb:section", NS)
+    assert section is not None
+    rendered: list[str | None] = []
+    for child in section:
+        if not isinstance(child.tag, str):
+            continue
+        if etree.QName(child).localname == "empty-line":
+            rendered.append(None)
+            continue
+        code = child.find("fb:code", NS)
+        assert code is not None
+        rendered.append(code.text or "")
+    assert rendered == ["  ██░░  ", None, "line 2\t", "third"]
+
+
+def test_single_line_code_block_renders_as_one_code_paragraph() -> None:
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock('    print("ok")')],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    section = root.find("./fb:body/fb:section", NS)
+    assert section is not None
+    children = [child for child in section if isinstance(child.tag, str)]
+    assert [etree.QName(child).localname for child in children] == ["p"]
+    code = children[0].find("fb:code", NS)
+    assert code is not None
+    assert children[0].text is None
+    assert code.text == '    print("ok")'
 
 
 def test_huge_table_spans_are_capped() -> None:

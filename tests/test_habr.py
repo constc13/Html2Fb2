@@ -386,8 +386,13 @@ def test_habr_book_conversion_order_metadata_nested_sections_and_xsd(
     ):
         assert expected in chapter1_text
     chapter1_code = chapter1.xpath(".//fb:p/fb:code/text()", namespaces=NS)
-    assert "const message = 'Hello World'\n\nmessage.toLowerCase()" in chapter1_code
+    assert "const message = 'Hello World'" in chapter1_code
+    assert "message.toLowerCase()" in chapter1_code
+    assert all("\n" not in line for line in chapter1_code)
+    assert chapter1.xpath(".//fb:empty-line", namespaces=NS)
+    assert "├────────┼─────────┤" in chapter1_code
     assert any("Операция" in line and "Результат" in line for line in chapter1_code)
+    assert any("│Сложение│Сумма····│" in line for line in chapter1_code)
     chapter1_subtitles = chapter1.xpath(".//fb:subtitle//text()", namespaces=NS)
     assert "Подзаголовок с кодом" in chapter1_subtitles
     assert "жирный" in chapter1.xpath(".//fb:strong//text()", namespaces=NS)

@@ -291,6 +291,8 @@ def _text_width(text: str) -> int:
 
 
 _TABLE_PAD_CHAR = "\u00b7"
+_TABLE_HORIZONTAL = "\u2500"
+_TABLE_VERTICAL = "\u2502"
 
 
 def _pad_text(text: str, width: int) -> str:
@@ -298,8 +300,8 @@ def _pad_text(text: str, width: int) -> str:
     return text + _TABLE_PAD_CHAR * padding
 
 
-_TABLE_SEPARATOR = " | "
-_TABLE_SEP_WIDTH = len(_TABLE_SEPARATOR)
+def _table_rule(widths: Sequence[int], left: str, junction: str, right: str) -> str:
+    return left + junction.join(_TABLE_HORIZONTAL * width for width in widths) + right
 
 
 def _take_width_prefix(word: str, width: int) -> tuple[str, str]:
@@ -385,8 +387,8 @@ def _table_lines(block: TableBlock) -> list[str]:
             max((_text_width(word) for word in text.split()), default=1),
         )
 
-    separator_width = _TABLE_SEP_WIDTH * (column_count - 1)
-    available = max(column_count, settings.TABLE_MAX_WIDTH - separator_width)
+    border_width = column_count + 1
+    available = max(column_count, settings.TABLE_MAX_WIDTH - border_width)
     if sum(natural) <= available:
         widths = natural[:]
     else:
@@ -412,21 +414,25 @@ def _table_lines(block: TableBlock) -> list[str]:
             widths[chosen] += 1
             remaining -= 1
 
-    # Make sure a spanning header/content fits into its columns.
+    # Let spanning headers/content expand within the remaining width budget;
+    # wider text still wraps inside the available span.
     for (row_index, col), cell in cells_by_position.items():
         if cell.colspan <= 1:
             continue
         span = min(cell.colspan, column_count - col)
-        span_width = sum(widths[col : col + span]) + _TABLE_SEP_WIDTH * (span - 1)
+        span_width = sum(widths[col : col + span]) + (span - 1)
         deficit = _text_width(cell_texts[(row_index, col)]) - span_width
-        if deficit > 0:
-            extra, remainder = divmod(deficit, span)
+        expand = min(deficit, max(0, available - sum(widths)))
+        if expand > 0:
+            extra, remainder = divmod(expand, span)
             for offset in range(span):
                 widths[col + offset] += extra
             for offset in range(remainder):
                 widths[col + offset] += 1
 
-    lines: list[str] = []
+    lines: list[str] = [
+        _table_rule(widths, "\u250c", "\u252c", "\u2510"),
+    ]
     for row_index in range(max_row + 1):
         segments: list[tuple[list[str], int]] = []
         col = 0
@@ -437,7 +443,7 @@ def _table_lines(block: TableBlock) -> list[str]:
                 col += 1
                 continue
             span = min(cell.colspan, column_count - col)
-            span_width = sum(widths[col : col + span]) + _TABLE_SEP_WIDTH * (span - 1)
+            span_width = sum(widths[col : col + span]) + (span - 1)
             segments.append(
                 (_wrap_text(cell_texts[(row_index, col)], span_width), span_width)
             )
@@ -445,22 +451,19 @@ def _table_lines(block: TableBlock) -> list[str]:
 
         row_height = max(len(cell_lines) for cell_lines, _ in segments)
         for line_index in range(row_height):
-            parts: list[str] = []
-            for index, (cell_lines, segment_width) in enumerate(segments):
+            cells: list[str] = []
+            for cell_lines, segment_width in segments:
                 text = cell_lines[line_index] if line_index < len(cell_lines) else ""
-                # Keep the last column unpadded so no trailing filler appears.
-                parts.append(
-                    _pad_text(text, segment_width)
-                    if index < len(segments) - 1
-                    else text
-                )
-            lines.append(_TABLE_SEPARATOR.join(parts).rstrip())
+                cells.append(_pad_text(text, segment_width))
+            line = _TABLE_VERTICAL + _TABLE_VERTICAL.join(cells) + _TABLE_VERTICAL
+            lines.append(line.rstrip())
         if row_index == 0 and any(
             cells_by_position[(row_index, col)].header
             for col in range(column_count)
             if (row_index, col) in cells_by_position
         ):
-            lines.append("-+-".join("-" * width for width in widths))
+            lines.append(_table_rule(widths, "\u251c", "\u253c", "\u2524"))
+    lines.append(_table_rule(widths, "\u2514", "\u2534", "\u2518"))
 
     return lines
 
@@ -495,9 +498,14 @@ def _render_block(parent: etree._Element, block: Block) -> None:
         subtitle = etree.SubElement(parent, _qn("subtitle"))
         _append_inlines(subtitle, block.inlines)
     elif isinstance(block, CodeBlock):
-        paragraph = etree.SubElement(parent, _qn("p"))
-        code = etree.SubElement(paragraph, _qn("code"))
-        code.text = block.text
+        text = block.text.replace("\r\n", "\n").replace("\r", "\n")
+        for line in text.split("\n"):
+            if line:
+                paragraph = etree.SubElement(parent, _qn("p"))
+                code = etree.SubElement(paragraph, _qn("code"))
+                code.text = line
+            else:
+                etree.SubElement(parent, _qn("empty-line"))
     elif isinstance(block, ListBlock):
         _render_list(parent, block, 0)
     elif isinstance(block, TableBlock):
