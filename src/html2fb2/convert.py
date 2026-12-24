@@ -35,6 +35,32 @@ from html2fb2.errors import (
     SourceError,
     _CrossHostRedirectError,
 )
+from html2fb2.model import (
+    Article,
+    Block,
+    Book,
+    ChapterLink,
+    CodeBlock,
+    Emphasis,
+    Image,
+    Inline,
+    InlineCode,
+    Link,
+    ListBlock,
+    ListItem,
+    Paragraph,
+    SectionHeading,
+    Strike,
+    Strong,
+    Sub,
+    Subtitle,
+    Sup,
+    TableBlock,
+    TableCell,
+    TableRow,
+    Text,
+    _INLINE_WRAPPERS,
+)
 
 # Facade re-exports used by tests (read-only snapshots; live values live in settings).
 FB2_NS = settings.FB2_NS
@@ -300,152 +326,6 @@ def _load_source_html(
         f"Некорректный источник {_display_url(raw_source)!r}: "
         "ожидается путь к .url-файлу или HTTP(S)-URL"
     )
-
-
-# ---------------------------------------------------------------------------
-# Extracted article model
-
-
-@dataclass(slots=True)
-class Text:
-    text: str
-
-
-@dataclass(slots=True)
-class Strong:
-    children: list[Inline]
-
-
-@dataclass(slots=True)
-class Emphasis:
-    children: list[Inline]
-
-
-@dataclass(slots=True)
-class Strike:
-    children: list[Inline]
-
-
-@dataclass(slots=True)
-class InlineCode:
-    children: list[Inline]
-
-
-@dataclass(slots=True)
-class Link:
-    href: str
-    children: list[Inline]
-
-
-@dataclass(slots=True)
-class Image:
-    src: str
-    alt: str = ""
-    caption: str = ""
-    data: bytes | None = None
-    content_type: str | None = None
-
-
-@dataclass(slots=True)
-class Sub:
-    children: list[Inline]
-
-
-@dataclass(slots=True)
-class Sup:
-    children: list[Inline]
-
-
-Inline = Text | Strong | Emphasis | Strike | InlineCode | Link | Sub | Sup | Image
-_INLINE_WRAPPERS = (Strong, Emphasis, Strike, InlineCode, Link, Sub, Sup)
-
-
-@dataclass(slots=True)
-class Paragraph:
-    inlines: list[Inline]
-
-
-@dataclass(slots=True)
-class Subtitle:
-    inlines: list[Inline]
-
-
-@dataclass(slots=True)
-class SectionHeading:
-    text: str
-
-
-@dataclass(slots=True)
-class CodeBlock:
-    text: str
-
-
-@dataclass(slots=True)
-class ListItem:
-    inlines: list[Inline]
-    children: list[ListBlock] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class ListBlock:
-    ordered: bool
-    start: int
-    items: list[ListItem]
-
-
-@dataclass(slots=True)
-class TableCell:
-    header: bool
-    inlines: list[Inline]
-    colspan: int = 1
-    rowspan: int = 1
-    align: str | None = None
-
-
-@dataclass(slots=True)
-class TableRow:
-    cells: list[TableCell]
-
-
-@dataclass(slots=True)
-class TableBlock:
-    rows: list[TableRow]
-
-
-Block = Paragraph | Subtitle | SectionHeading | CodeBlock | ListBlock | TableBlock | Image
-
-
-@dataclass(frozen=True, slots=True)
-class ChapterLink:
-    part: int
-    title: str
-    url: str
-    blog: str
-    article_id: str
-
-
-@dataclass(slots=True)
-class Article:
-    title: str
-    author: str
-    published: date | None
-    published_text: str
-    lang: str
-    genre: str
-    source_url: str
-    annotation: str | None
-    blocks: list[Block]
-    chapters: list[ChapterLink] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class Book:
-    title: str
-    authors: list[str]
-    lang: str
-    genre: str
-    source_url: str
-    chapters: list[Article]
 
 
 # ---------------------------------------------------------------------------
