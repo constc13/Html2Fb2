@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from datetime import date
 from functools import lru_cache
 
 from bs4 import BeautifulSoup, Comment, Tag
 
 from html2fb2 import settings
-from html2fb2.model import Image, Inline, Text, _INLINE_WRAPPERS
+from html2fb2.model import Article, Image, Inline, Text, _INLINE_WRAPPERS
 
 
 @lru_cache(maxsize=8)
@@ -109,3 +110,14 @@ def _inline_plain_text(inlines: list[Inline]) -> str:
         elif isinstance(node, _INLINE_WRAPPERS):
             parts.append(_inline_plain_text(node.children))
     return _normalize_space("".join(parts))
+
+
+def _collect_unique_authors(chapters: Sequence[Article]) -> list[str]:
+    authors: list[str] = []
+    for chapter in chapters:
+        author = chapter.author.strip()
+        if author and author not in authors:
+            authors.append(author)
+    if not authors:
+        authors.append(settings.NEUTRAL_AUTHOR)
+    return authors

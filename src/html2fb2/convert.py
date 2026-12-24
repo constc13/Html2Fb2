@@ -50,7 +50,10 @@ from html2fb2.fetch import (
     is_http_url,
     read_url_file,
 )
-from html2fb2.images import _normalize_image_hosts, _process_images
+from html2fb2.images import (
+    _normalize_image_hosts,
+    _process_images_if_enabled,
+)
 from html2fb2.model import (
     Article,
     Book,
@@ -60,6 +63,7 @@ from html2fb2.model import (
     Text,
 )
 from html2fb2.render import render_book_fb2, render_fb2
+from html2fb2.text import _collect_unique_authors
 
 
 def _build_book(
@@ -197,13 +201,7 @@ def _build_book(
         chapters.append(replace(chapter, blocks=cleaned_blocks))
 
     first = chapters[0]
-    authors: list[str] = []
-    for chapter in chapters:
-        author = chapter.author.strip()
-        if author and author not in authors:
-            authors.append(author)
-    if not authors:
-        authors.append(settings.NEUTRAL_AUTHOR)
+    authors = _collect_unique_authors(chapters)
 
     # A remote source points to the first canonical page; a local file keeps
     # its own src-url even when the book starts from another part.
@@ -365,23 +363,23 @@ def convert_source(
             timeout=timeout,
             include_images=images,
         )
-        if images:
-            _process_images(
-                book.chapters,
-                client=client,
-                timeout=timeout,
-                warnings=warnings,
-                extra_image_hosts=extra_image_hosts,
-            )
-        return ConversionResult(render_book_fb2(book), warnings)
-    if images:
-        _process_images(
-            [article],
+        _process_images_if_enabled(
+            book.chapters,
+            enabled=images,
             client=client,
             timeout=timeout,
             warnings=warnings,
             extra_image_hosts=extra_image_hosts,
         )
+        return ConversionResult(render_book_fb2(book), warnings)
+    _process_images_if_enabled(
+        [article],
+        enabled=images,
+        client=client,
+        timeout=timeout,
+        warnings=warnings,
+        extra_image_hosts=extra_image_hosts,
+    )
     return ConversionResult(render_fb2(article), warnings)
 
 

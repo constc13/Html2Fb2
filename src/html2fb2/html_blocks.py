@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from datetime import date
 from urllib.parse import urljoin, urlsplit
 
@@ -74,11 +75,21 @@ _SKIP_TAGS = {
 
 _SKIP_INLINE_TAGS = _SKIP_TAGS | {"head", "title", "link", "meta", "hr"}
 
+
+def _iter_inline_links(nodes: list[Inline]) -> Iterator[Link]:
+    for node in nodes:
+        if isinstance(node, _INLINE_WRAPPERS):
+            if isinstance(node, Link):
+                yield node
+            yield from _iter_inline_links(node.children)
+
+
 def _heading_anchor(tag: Tag) -> str | None:
     value = tag.get(settings.MD_ANCHOR_ATTR)
     if not isinstance(value, str) or not value:
         return None
     return value
+
 
 _BLOCK_TAGS = {
     "address",

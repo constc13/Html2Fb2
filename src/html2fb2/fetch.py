@@ -322,6 +322,54 @@ def _host_allowed(
     return False
 
 
+class _StreamRedirectError(Exception):
+    """Internal signal for redirect failures in the shared stream helper."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+@contextmanager
+def _stream_get_redirects(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    check_hop: Callable[[str, int], None],
+    pause_hop: Callable[[str], None] | None,
+    max_redirects: int,
+) -> Iterator[httpx.Response]:
+    """Stream a GET response, following bounded redirects hop by hop."""
+    current = url
+    redirects = 0
+    while True:
+        check_hop(current, redirects)
+        if pause_hop is not None:
+            pause_hop(current)
+        with client.stream(
+            "GET",
+            current,
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as response:
+            status = response.status_code
+            if status in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location or not location.strip():
+                    raise _StreamRedirectError("location")
+                if redirects >= max_redirects:
+                    raise _StreamRedirectError("limit")
+                redirects += 1
+                # Only GET is issued, so 303 needs no method change.
+                current = urljoin(current, location.strip())
+                continue
+            yield response
+            return
+
+
 class _CrawlSession:
     """Sequential bounded page fetcher shared by Habr and GitHub crawls."""
 
@@ -366,9 +414,7 @@ class _CrawlSession:
         allowed_hosts: frozenset[str] | None,
         display_url: str,
     ) -> Iterator[httpx.Response]:
-        current_url = url
-        redirects = 0
-        while True:
+        def check_hop(current_url: str, redirects: int) -> None:
             if not is_http_url(current_url):
                 raise FetchError(
                     "Поддерживаются только корректные HTTP(S)-URL: "
@@ -387,33 +433,28 @@ class _CrawlSession:
                     f"Запрос {display_url} перенаправлен на неразрешённый "
                     f"домен {host or 'не указан'}"
                 )
-            self._wait_for_host(current_url)
-            with self.client.stream(
-                "GET",
-                current_url,
+
+        try:
+            with _stream_get_redirects(
+                self.client,
+                url,
                 headers=headers,
                 timeout=self.timeout,
-                follow_redirects=False,
+                check_hop=check_hop,
+                pause_hop=self._wait_for_host,
+                max_redirects=settings.CRAWL_MAX_REDIRECTS,
             ) as response:
-                status = response.status_code
-                if status in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location")
-                    if not location or not location.strip():
-                        raise FetchError(
-                            f"Не удалось загрузить {display_url}: "
-                            "редирект без заголовка Location"
-                        )
-                    if redirects >= settings.CRAWL_MAX_REDIRECTS:
-                        raise FetchError(
-                            f"Не удалось загрузить {display_url}: "
-                            "слишком много редиректов"
-                        )
-                    redirects += 1
-                    # fetch_text only issues GET, so 303 needs no method change.
-                    current_url = urljoin(current_url, location.strip())
-                    continue
                 yield response
-                return
+        except _StreamRedirectError as exc:
+            if exc.kind == "location":
+                raise FetchError(
+                    f"Не удалось загрузить {display_url}: "
+                    "редирект без заголовка Location"
+                ) from exc
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: "
+                "слишком много редиректов"
+            ) from exc
 
     def _fetch_raw(
         self,
