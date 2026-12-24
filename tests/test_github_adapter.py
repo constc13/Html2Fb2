@@ -15,6 +15,7 @@ from html2fb2.convert import (
     convert_source,
     html_to_fb2,
 )
+from html2fb2.crawl import _github_doc_anchor_prefix
 from html2fb2.settings import FB2_NS, XLINK_NS
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -158,7 +159,8 @@ def test_github_readme_structures_links_and_mermaid() -> None:
         root.xpath(".//fb:body//fb:section/@id", namespaces=NS)
     )
     internal_hrefs = [href for href in hrefs if href.startswith("#")]
-    assert "#gh-section-two" in internal_hrefs
+    anchor_prefix = _github_doc_anchor_prefix("README.md")
+    assert f"#{anchor_prefix}section-two" in internal_hrefs
     assert all(href[1:] in section_ids for href in internal_hrefs)
     assert "За пределы" in body_text
     # Mermaid is preserved as a code block, never executed.
@@ -195,14 +197,15 @@ def test_github_readme_toc_anchors_resolve_to_unique_sections() -> None:
     internal_targets = [
         href[1:] for href in hrefs if href.startswith("#")
     ]
+    anchor_prefix = _github_doc_anchor_prefix("README.md")
     expected_targets = {
-        "gh-section-two",
-        "gh-проверка-ссылок-кириллица-и-пробелы",
-        "gh-40-приёмов",
-        "gh-повторяющийся-заголовок",
-        "gh-повторяющийся-заголовок-1",
-        "gh-это-не-harnessio",
-        "gh-глубокий-заголовок",
+        f"{anchor_prefix}section-two",
+        f"{anchor_prefix}проверка-ссылок-кириллица-и-пробелы",
+        f"{anchor_prefix}40-приёмов",
+        f"{anchor_prefix}повторяющийся-заголовок",
+        f"{anchor_prefix}повторяющийся-заголовок-1",
+        f"{anchor_prefix}это-не-harnessio",
+        f"{anchor_prefix}глубокий-заголовок",
     }
     assert set(internal_targets) == expected_targets
 
@@ -213,11 +216,13 @@ def test_github_readme_toc_anchors_resolve_to_unique_sections() -> None:
         assert ids.count(target) == 1
 
     h2_section = body.xpath(
-        ".//fb:section[@id='gh-section-two']", namespaces=NS
+        f".//fb:section[@id='{anchor_prefix}section-two']",
+        namespaces=NS,
     )
     assert len(h2_section) == 1
     h3_section = h2_section[0].xpath(
-        "./fb:section[@id='gh-это-не-harnessio']", namespaces=NS
+        f"./fb:section[@id='{anchor_prefix}это-не-harnessio']",
+        namespaces=NS,
     )
     assert len(h3_section) == 1
     assert normalize_text(
@@ -225,7 +230,8 @@ def test_github_readme_toc_anchors_resolve_to_unique_sections() -> None:
     ) == "Это не Harness.io"
     assert not h3_section[0].xpath(".//fb:subtitle", namespaces=NS)
     h4_section = h3_section[0].xpath(
-        "./fb:section[@id='gh-глубокий-заголовок']", namespaces=NS
+        f"./fb:section[@id='{anchor_prefix}глубокий-заголовок']",
+        namespaces=NS,
     )
     assert len(h4_section) == 1
     assert not h4_section[0].xpath(".//fb:subtitle", namespaces=NS)
@@ -277,18 +283,151 @@ def test_github_readme_adjacent_headings_keep_only_anchored_empty_section() -> N
     assert "After target" in body_text
     assert "Текст с целью." in body_text
     assert "Текст после цели." in body_text
+    anchor_prefix = _github_doc_anchor_prefix("README.md")
+    target_id = f"{anchor_prefix}target-empty"
     target = body.xpath(
-        ".//fb:section[@id='gh-target-empty']", namespaces=NS
+        f".//fb:section[@id='{target_id}']", namespaces=NS
     )
     assert len(target) == 1
     assert normalize_text(
         "".join(target[0].xpath("./fb:title//text()", namespaces=NS))
     ) == "Target empty"
     hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
-    assert hrefs == ["#gh-target-empty"]
+    assert hrefs == [f"#{target_id}"]
     section_ids = root.xpath(".//fb:body//fb:section/@id", namespaces=NS)
-    assert section_ids == ["gh-target-empty"]
+    assert section_ids == [target_id]
     assert records == [f"{RAW}/README.md"]
+
+
+def test_github_readme_empty_heading_does_not_create_dangling_anchor() -> None:
+    readme = (
+        "# Empty heading\n\n"
+        "[пустой якорь](#section)\n\n"
+        "## ![](docs/empty.png)\n\n"
+        "[реальная ссылка](#real)\n\n"
+        "## Real\n\n"
+        "Текст.\n"
+    )
+    records: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == f"{RAW}/README.md":
+            return httpx.Response(
+                200,
+                text=readme,
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client)
+    validate_against_xsd(result.xml)
+    root = parse_fb2(result.xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    body_text = normalize_text("".join(body.itertext()))
+    assert "пустой якорь" in body_text
+    assert "реальная ссылка" in body_text
+    assert "Real" in body_text
+    anchor_prefix = _github_doc_anchor_prefix("README.md")
+    hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
+    assert hrefs == [f"#{anchor_prefix}real"]
+    section_ids = root.xpath(".//fb:body//fb:section/@id", namespaces=NS)
+    assert section_ids == [f"{anchor_prefix}real"]
+    assert records == [f"{RAW}/README.md"]
+
+
+def test_github_readme_crawl_namespaces_anchors_per_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[str] = []
+    freezetime(monkeypatch)
+    readme = (
+        "# README\n\n"
+        "[Общий раздел](#общий-раздел)\n\n"
+        "[Гайд](docs/guide.md)\n\n"
+        "## Общий раздел\n\n"
+        "Текст README.\n"
+    )
+    guide = (
+        "# Guide\n\n"
+        "[Общий раздел](#общий-раздел)\n\n"
+        "## Общий раздел\n\n"
+        "Текст guide.\n"
+    )
+    docs = {"README.md": readme, "docs/guide.md": guide}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        prefix = f"{RAW}/"
+        if url.startswith(prefix):
+            path = url[len(prefix) :]
+            text = docs.get(path)
+            if text is not None:
+                return httpx.Response(
+                    200,
+                    text=text,
+                    headers={"content-type": "text/markdown; charset=utf-8"},
+                    request=request,
+                )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client, crawl=True)
+    validate_against_xsd(result.xml)
+    root = parse_fb2(result.xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    assert records == [f"{RAW}/README.md", f"{RAW}/docs/guide.md"]
+    chapters = body.xpath("./fb:section", namespaces=NS)
+    assert len(chapters) == 2
+    readme_chapter, guide_chapter = chapters
+    all_ids = body.xpath(".//fb:section/@id", namespaces=NS)
+    assert len(all_ids) == len(set(all_ids))
+
+    readme_hrefs = [
+        href
+        for href in readme_chapter.xpath(
+            ".//fb:a/@xlink:href", namespaces=NS
+        )
+        if href.startswith("#")
+    ]
+    guide_hrefs = [
+        href
+        for href in guide_chapter.xpath(
+            ".//fb:a/@xlink:href", namespaces=NS
+        )
+        if href.startswith("#")
+    ]
+    assert len(readme_hrefs) == 1
+    assert len(guide_hrefs) == 1
+    readme_target = readme_hrefs[0][1:]
+    guide_target = guide_hrefs[0][1:]
+    assert readme_target.startswith(
+        _github_doc_anchor_prefix("README.md")
+    )
+    assert guide_target.startswith(
+        _github_doc_anchor_prefix("docs/guide.md")
+    )
+    assert readme_target != guide_target
+    assert readme_target in all_ids
+    assert guide_target in all_ids
+    assert readme_chapter.xpath(
+        f".//fb:section[@id='{readme_target}']", namespaces=NS
+    )
+    assert not guide_chapter.xpath(
+        f".//fb:section[@id='{readme_target}']", namespaces=NS
+    )
+    assert guide_chapter.xpath(
+        f".//fb:section[@id='{guide_target}']", namespaces=NS
+    )
+    assert not readme_chapter.xpath(
+        f".//fb:section[@id='{guide_target}']", namespaces=NS
+    )
 
 
 def test_github_readme_crawl_bfs_documents_and_skips_code_external(

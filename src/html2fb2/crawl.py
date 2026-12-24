@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -293,6 +295,14 @@ def _iter_block_links(blocks: Sequence[Block]) -> Iterator[Link]:
                     yield from _iter_inline_links(cell.inlines)
 
 
+def _github_doc_anchor_prefix(path: str) -> str:
+    normalized = path.strip("/").replace("\\", "/")
+    digest = hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:8]
+    slug = re.sub(r"[^0-9A-Za-z]+", "-", normalized.lower()).strip("-")
+    slug = slug[:40].rstrip("-") or "doc"
+    return f"gh-{slug}-{digest}--"
+
+
 def _github_article(
     doc: _GitHubDoc,
     markdown: str,
@@ -305,7 +315,10 @@ def _github_article(
         posixpath.splitext(posixpath.basename(doc.path))[0] or doc.path
     )
 
-    analysis = _analyze_markdown(markdown)
+    analysis = _analyze_markdown(
+        markdown,
+        anchor_prefix=_github_doc_anchor_prefix(doc.path),
+    )
 
     def resolver(kind: str, href: str) -> str | None:
         return _resolve_markdown_href(

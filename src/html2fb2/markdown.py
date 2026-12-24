@@ -71,10 +71,19 @@ def _md_fragment_key(href: str) -> str | None:
 def _md_heading_html(
     level: int, content_html: str, anchor_id: str, targeted: bool
 ) -> str:
-    attrs = f' id="{_html_escape(anchor_id)}"'
-    if targeted:
-        attrs += f' {_MD_ANCHOR_ATTR}="{_html_escape(anchor_id)}"'
+    attrs = (
+        f' {_MD_ANCHOR_ATTR}="{_html_escape(anchor_id)}"'
+        if targeted
+        else ""
+    )
     return f"<h{level}{attrs}>{content_html}</h{level}>"
+
+
+def _md_has_visible_heading_text(text: str) -> bool:
+    value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    value = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", value)
+    value = re.sub(r"[`*_~]", "", value)
+    return bool(_normalize_space(value))
 
 
 def _md_find_closing(text: str, start: int, marker: str) -> int:
@@ -335,7 +344,8 @@ class _MarkdownContext:
     seen_h1: bool = False
     title: str = ""
     slugger: _HeadingSlugger = field(default_factory=_HeadingSlugger)
-    collected_headings: list[tuple[int, str]] | None = None
+    anchor_prefix: str = _GITHUB_ANCHOR_PREFIX
+    collected_headings: list[tuple[int, str, bool]] | None = None
     anchor_targets: frozenset[str] = frozenset()
 
 
@@ -352,9 +362,11 @@ def _md_heading(
     else:
         rendered_level = level
     slug = ctx.slugger.slug(content)
-    anchor_id = f"{_GITHUB_ANCHOR_PREFIX}{slug}"
+    anchor_id = f"{ctx.anchor_prefix}{slug}"
     if ctx.collected_headings is not None:
-        ctx.collected_headings.append((rendered_level, slug))
+        ctx.collected_headings.append(
+            (rendered_level, slug, _md_has_visible_heading_text(content))
+        )
     targeted = anchor_id in ctx.anchor_targets
     content_html = _md_inline(content, ctx.resolver)
     return rendered_level, content_html, anchor_id, targeted
@@ -648,11 +660,14 @@ def _md_render_blocks(lines: list[str], ctx: _MarkdownContext) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _MarkdownAnalysis:
+    anchor_prefix: str
     anchors: dict[str, str]
     target_anchors: frozenset[str]
 
 
-def _analyze_markdown(markdown: str) -> _MarkdownAnalysis:
+def _analyze_markdown(
+    markdown: str, *, anchor_prefix: str = _GITHUB_ANCHOR_PREFIX
+) -> _MarkdownAnalysis:
     normalized = markdown.replace("\r\n", "\n").replace("\r", "\n")
     requested: set[str] = set()
 
@@ -663,17 +678,25 @@ def _analyze_markdown(markdown: str) -> _MarkdownAnalysis:
                 requested.add(fragment)
         return None
 
-    ctx = _MarkdownContext(resolver=collect, collected_headings=[])
+    ctx = _MarkdownContext(
+        resolver=collect,
+        collected_headings=[],
+        anchor_prefix=anchor_prefix,
+    )
     _md_render_blocks(normalized.split("\n"), ctx)
     anchors: dict[str, str] = {}
-    for rendered_level, slug in ctx.collected_headings or []:
-        if rendered_level == 1:
+    for rendered_level, slug, visible in ctx.collected_headings or []:
+        if rendered_level == 1 or not visible:
             continue
-        anchors.setdefault(slug, f"{_GITHUB_ANCHOR_PREFIX}{slug}")
+        anchors.setdefault(slug, f"{anchor_prefix}{slug}")
     target_anchors = frozenset(
         anchor_id for slug, anchor_id in anchors.items() if slug in requested
     )
-    return _MarkdownAnalysis(anchors=anchors, target_anchors=target_anchors)
+    return _MarkdownAnalysis(
+        anchor_prefix=anchor_prefix,
+        anchors=anchors,
+        target_anchors=target_anchors,
+    )
 
 
 def _markdown_to_html(
@@ -688,7 +711,9 @@ def _markdown_to_html(
     if analysis is None:
         analysis = _analyze_markdown(normalized)
     ctx = _MarkdownContext(
-        resolver=resolver, anchor_targets=analysis.target_anchors
+        resolver=resolver,
+        anchor_prefix=analysis.anchor_prefix,
+        anchor_targets=analysis.target_anchors,
     )
     body = _md_render_blocks(normalized.split("\n"), ctx)
     title = ctx.title
