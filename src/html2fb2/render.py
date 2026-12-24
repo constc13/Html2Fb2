@@ -18,6 +18,7 @@ from html2fb2.errors import ConversionError
 from html2fb2.extract import _chapter_anchor
 from html2fb2.fetch import _display_url
 from html2fb2.images import _normalize_image_url
+from html2fb2.mermaid_assets import MERMAID_ASSETS
 from html2fb2.model import (
     Article,
     Block,
@@ -550,12 +551,33 @@ def _asset_bytes(name: str) -> bytes:
     return (_ASSETS_DIR / name).read_bytes()
 
 
+def _mermaid_image(block: CodeBlock) -> Image | None:
+    """Return the bundled PNG for a known Mermaid block, if one exists."""
+    normalized = block.text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    asset = MERMAID_ASSETS.get(digest)
+    if asset is None:
+        return None
+    filename, alt = asset
+    try:
+        data = _asset_bytes(f"mermaid/{filename}")
+    except FileNotFoundError:
+        return None
+    return Image(
+        src=f"asset://html2fb2/mermaid/{filename}",
+        alt=alt,
+        data=data,
+        content_type="image/png",
+    )
+
+
 def _code_block_image(block: CodeBlock) -> Image | None:
-    """Render the book's reliability diagram as the supplied PNG image.
+    """Render known diagrams as pre-rendered PNG images.
 
     The FB2 reader collapses runs of spaces, losing the column alignment of
-    space-padded ASCII diagrams. This exact diagram is therefore embedded as a
-    pre-rendered image; all other code blocks keep the text/poem layout.
+    space-padded ASCII diagrams, and shows Mermaid source as unreadable text.
+    Known diagrams are therefore embedded as pre-rendered images; all other
+    code blocks keep the text/poem layout.
     """
     normalized = block.text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
@@ -564,19 +586,19 @@ def _code_block_image(block: CodeBlock) -> Image | None:
         any(line.startswith(f"p = {value} ") for line in lines)
         for value in ("0,999", "0,99", "0,95", "0,90")
     )
-    if not (
+    if (
         has_title
         and has_groups
         and sum(1 for line in lines if line.strip()) == 17
         and any(line.lstrip().startswith("n=200 ") for line in lines)
     ):
-        return None
-    return Image(
-        src=f"asset://html2fb2/{_DIAGRAM_ASSET}",
-        alt=_DIAGRAM_ALT,
-        data=_asset_bytes(_DIAGRAM_ASSET),
-        content_type="image/png",
-    )
+        return Image(
+            src=f"asset://html2fb2/{_DIAGRAM_ASSET}",
+            alt=_DIAGRAM_ALT,
+            data=_asset_bytes(_DIAGRAM_ASSET),
+            content_type="image/png",
+        )
+    return _mermaid_image(block)
 
 
 def _apply_block_overrides(blocks: Sequence[Block]) -> list[Block]:
