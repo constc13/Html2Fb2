@@ -72,6 +72,16 @@ from html2fb2.model import (
     Text,
     _INLINE_WRAPPERS,
 )
+from html2fb2.text import (
+    _clean_published_text,
+    _element_raw_text,
+    _element_text,
+    _inline_plain_text,
+    _normalize_author,
+    _normalize_space,
+    _parse_date_text,
+    _russian_date_text,
+)
 
 # Facade re-exports used by tests (read-only snapshots; live values live in settings).
 FB2_NS = settings.FB2_NS
@@ -89,92 +99,6 @@ HABR_PAGE_HOSTS = settings.HABR_PAGE_HOSTS
 # Source loading
 
 
-
-
-# ---------------------------------------------------------------------------
-# Date and text helpers
-
-
-_RU_DATE_RE = re.compile(
-    r"(\d{1,2})\s+(" + "|".join(settings.RU_MONTHS) + r")\s+(\d{4})",
-    re.IGNORECASE,
-)
-_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
-_DOT_DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
-
-
-def _parse_date_text(text: str) -> date | None:
-    if not text:
-        return None
-    match = _ISO_DATE_RE.search(text)
-    if match:
-        try:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        except ValueError:
-            pass
-    match = _RU_DATE_RE.search(text)
-    if match:
-        try:
-            return date(
-                int(match.group(3)),
-                settings.RU_MONTHS[match.group(2).lower()],
-                int(match.group(1)),
-            )
-        except ValueError:
-            pass
-    match = _DOT_DATE_RE.search(text)
-    if match:
-        try:
-            return date(int(match.group(3)), int(match.group(2)), int(match.group(1)))
-        except ValueError:
-            pass
-    return None
-
-
-def _russian_date_text(value: date) -> str:
-    return f"{value.day} {settings.RU_MONTH_NAMES[value.month]} {value.year}"
-
-
-def _normalize_space(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _element_text(element: Tag | BeautifulSoup) -> str:
-    parts: list[str] = []
-    for string in element.find_all(string=True):
-        if isinstance(string, Comment):
-            continue
-        parts.append(str(string))
-    return _normalize_space("".join(parts))
-
-
-def _element_raw_text(element: Tag) -> str:
-    parts: list[str] = []
-    for string in element.find_all(string=True):
-        if isinstance(string, Comment):
-            continue
-        parts.append(str(string))
-    return "".join(parts)
-
-
-def _normalize_author(name: str) -> str:
-    name = _normalize_space(name)
-    name = re.sub(r"^(?:автор|author|by)\b\s*[:\-–—]?\s*", "", name, flags=re.IGNORECASE)
-    name = name.strip()
-    if name and name == name.lower():
-        name = name.title()
-    return name
-
-
-def _clean_published_text(text: str) -> str:
-    text = _normalize_space(text)
-    text = re.sub(
-        r"^(?:опубликовано|дата публикации|published)\b\s*[:\-–—]?\s*",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-    return text.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -2521,16 +2445,6 @@ def _render_list(parent: etree._Element, block: ListBlock, depth: int) -> None:
             _render_list(parent, child, depth + 1)
 
 
-def _inline_plain_text(inlines: list[Inline]) -> str:
-    parts: list[str] = []
-    for node in inlines:
-        if isinstance(node, Text):
-            parts.append(node.text)
-        elif isinstance(node, Image):
-            parts.append(node.alt or node.caption)
-        elif isinstance(node, _INLINE_WRAPPERS):
-            parts.append(_inline_plain_text(node.children))
-    return _normalize_space("".join(parts))
 
 
 def _text_width(text: str) -> int:
