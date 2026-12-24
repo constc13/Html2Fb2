@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import SplitResult, urljoin, urlsplit
@@ -449,7 +449,10 @@ class _CrawlSession:
                         total += len(chunk)
                         # API metadata has its own limit and is not counted in the
                         # HTML/Markdown crawl byte budget.
-                        assert max_bytes is not None
+                        if max_bytes is None:
+                            raise RuntimeError(
+                                "max_bytes must be set when count_in_budget is False"
+                            )
                         if total > max_bytes:
                             raise FetchError(
                                 "Превышен лимит метаданных GitHub API "
@@ -488,6 +491,7 @@ class _CrawlSession:
         optional: bool = False,
         allowed_hosts: frozenset[str] | None = None,
     ) -> tuple[str, str] | None:
+        display_url = _display_url(url)
         result = self._fetch_raw(
             url,
             accept=accept,
@@ -499,11 +503,15 @@ class _CrawlSession:
             return None
         raw, final_url, encoding = result
         try:
-            text = raw.decode(encoding) if encoding else _decode_url_bytes(raw)
-        except (LookupError, UnicodeDecodeError):
-            text = _decode_url_bytes(raw)
+            try:
+                text = raw.decode(encoding) if encoding else _decode_url_bytes(raw)
+            except (LookupError, UnicodeDecodeError):
+                text = _decode_url_bytes(raw)
+        except (UnicodeError, ValueError) as exc:
+            raise FetchError(
+                f"Некорректный URL {display_url}: {_display_url(str(exc))}"
+            ) from exc
         if not text.strip():
-            display_url = _display_url(url)
             raise FetchError(
                 f"Не удалось загрузить {display_url}: получен пустой документ"
             )
@@ -524,6 +532,7 @@ class _CrawlSession:
             max_bytes=max_bytes,
             count_in_budget=False,
         )
-        assert result is not None
+        if result is None:
+            raise RuntimeError("fetch_bytes did not receive a response body")
         raw, final_url, _encoding = result
         return raw, final_url

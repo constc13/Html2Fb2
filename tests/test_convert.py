@@ -9,8 +9,6 @@ from lxml import etree
 from html2fb2 import __version__
 from html2fb2.cli import build_parser
 from html2fb2.convert import (
-    FB2_NS,
-    XLINK_NS,
     ExtractionError,
     FetchError,
     SourceError,
@@ -21,6 +19,7 @@ from html2fb2.convert import (
     resolve_output_path,
     save_fb2,
 )
+from html2fb2.settings import FB2_NS, XLINK_NS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FIXTURE_HTML = (FIXTURES / "pytex_article.html").read_text(encoding="utf-8")

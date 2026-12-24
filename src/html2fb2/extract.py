@@ -6,41 +6,30 @@ import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
-from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from bs4 import BeautifulSoup, Tag
 
 from html2fb2 import settings
 from html2fb2.errors import ExtractionError
-from html2fb2.fetch import _display_url, is_http_url
+from html2fb2.fetch import _display_url
 from html2fb2.model import (
     Article,
     Block,
     ChapterLink,
     CodeBlock,
-    Emphasis,
-    Image,
     Inline,
-    InlineCode,
     Link,
     ListBlock,
     ListItem,
     Paragraph,
     SectionHeading,
-    Strike,
-    Strong,
-    Sub,
     Subtitle,
-    Sup,
-    TableBlock,
-    TableCell,
-    TableRow,
     Text,
     _INLINE_WRAPPERS,
 )
 from html2fb2.text import (
     _clean_published_text,
-    _element_raw_text,
     _element_text,
     _inline_plain_text,
     _normalize_author,
@@ -1140,4 +1129,3 @@ def extract_article(
     raise ExtractionError(
         "Не удалось найти основной контент статьи: нет семантического контейнера article/main"
     )
-

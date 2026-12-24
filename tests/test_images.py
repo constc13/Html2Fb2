@@ -8,13 +8,12 @@ import httpx
 import pytest
 from lxml import etree
 
-import html2fb2.convert as convert
+from html2fb2 import settings
 from html2fb2.convert import (
-    FB2_NS,
-    XLINK_NS,
     convert_source,
     html_to_fb2,
 )
+from html2fb2.settings import FB2_NS, XLINK_NS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 ROOT = Path(__file__).resolve().parents[1]
@@ -218,7 +217,7 @@ def test_image_over_per_file_limit_is_skipped_and_next_loaded(
 ) -> None:
     freezetime(monkeypatch)
     records: list[str] = []
-    too_large = b"\xff\xd8\xff\xe0" + b"0" * convert.IMAGE_MAX_BYTES
+    too_large = b"\xff\xd8\xff\xe0" + b"0" * settings.IMAGE_MAX_BYTES
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)

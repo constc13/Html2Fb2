@@ -9,16 +9,16 @@ import httpx
 import pytest
 from lxml import etree
 
-import html2fb2.convert as convert
+from html2fb2 import settings
 from html2fb2.cli import main
 from html2fb2.convert import (
-    FB2_NS,
-    XLINK_NS,
     CrawlLimitError,
     FetchError,
     convert_source,
     save_fb2,
 )
+from html2fb2.fetch import _CrawlSession
+from html2fb2.settings import FB2_NS, XLINK_NS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 ROOT = Path(__file__).resolve().parents[1]
@@ -556,10 +556,10 @@ def test_fetch_text_rejects_redirect_chain_over_limit(
         return httpx.Response(200, text="ok", request=request)
 
     with make_client(handler) as client:
-        session = convert._CrawlSession(client=client, timeout=5.0)
+        session = _CrawlSession(client=client, timeout=5.0)
         with pytest.raises(FetchError, match="слишком много редиректов"):
             session.fetch_text(
-                "https://habr.com/r0", allowed_hosts=convert.HABR_PAGE_HOSTS
+                "https://habr.com/r0", allowed_hosts=settings.HABR_PAGE_HOSTS
             )
     assert records == [f"https://habr.com/r{index}" for index in range(6)]
 
@@ -576,10 +576,10 @@ def test_fetch_text_redirect_without_location_is_fetch_error(
         return httpx.Response(status, request=request)
 
     with make_client(handler) as client:
-        session = convert._CrawlSession(client=client, timeout=5.0)
+        session = _CrawlSession(client=client, timeout=5.0)
         with pytest.raises(FetchError, match="Location"):
             session.fetch_text(
-                "https://habr.com/start", allowed_hosts=convert.HABR_PAGE_HOSTS
+                "https://habr.com/start", allowed_hosts=settings.HABR_PAGE_HOSTS
             )
     assert records == ["https://habr.com/start"]
 
@@ -605,14 +605,86 @@ def test_fetch_text_redirect_hops_observe_domain_pause(
         )
 
     with make_client(handler) as client:
-        session = convert._CrawlSession(client=client, timeout=5.0)
+        session = _CrawlSession(client=client, timeout=5.0)
         fetched = session.fetch_text(
-            "https://habr.com/one", allowed_hosts=convert.HABR_PAGE_HOSTS
+            "https://habr.com/one", allowed_hosts=settings.HABR_PAGE_HOSTS
         )
 
     assert fetched == ("ready", "https://habr.com/two")
     assert timestamps == [0.0, 1.0]
     assert sleeps == [1.0]
+
+
+def test_fetch_text_undecodable_body_is_fetch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    freezetime(monkeypatch)
+    broken_url = "https://habr.com/broken"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"\xff\xfeA",
+            headers={"content-type": "text/html; charset=utf-16-le"},
+            request=request,
+        )
+
+    with make_client(handler) as client:
+        session = _CrawlSession(client=client, timeout=5.0)
+        with pytest.raises(FetchError) as excinfo:
+            session.fetch_text(
+                broken_url, allowed_hosts=settings.HABR_PAGE_HOSTS
+            )
+    assert broken_url in str(excinfo.value)
+
+
+def test_habr_crawl_undecodable_linked_page_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    freezetime(monkeypatch)
+    child_url = "https://habr.com/ru/companies/macloud/articles/1076595/"
+    seed_page = make_habr_page(
+        SEED_ID,
+        SEED_TITLE,
+        f'<p>Текст. <a href="{child_url}">Дочерняя</a></p>',
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == SEED_URL:
+            return httpx.Response(
+                200,
+                text=seed_page,
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        if url == child_url:
+            return httpx.Response(
+                200,
+                content=b"\xff\xfeA",
+                headers={"content-type": "text/html; charset=utf-16-le"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(SEED_URL, client=client, crawl=True)
+
+    assert any(
+        "Недоступна страница" in warning and "1076595" in warning
+        for warning in result.warnings
+    )
+    root = parse_fb2(result.xml)
+    sections = root.xpath("./fb:body/fb:section", namespaces=NS)
+    titles = [
+        normalize_text("".join(section.xpath("./fb:title//text()", namespaces=NS)))
+        for section in sections
+    ]
+    assert titles[0] == SEED_TITLE
+    assert titles[1] == "Недоступный материал"
+    unavailable_text = normalize_text("".join(sections[1].itertext()))
+    assert "Материал недоступен" in unavailable_text
+    assert child_url in result.xml
 
 
 def linkless_seed_page() -> str:

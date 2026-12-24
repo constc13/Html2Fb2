@@ -9,15 +9,17 @@ import pytest
 from lxml import etree
 
 from html2fb2.convert import (
+    ExtractionError,
+    TableBlock,
+    extract_article,
+    render_fb2,
+)
+from html2fb2.settings import (
     FB2_NS,
     NEUTRAL_AUTHOR,
     TABLE_MAX_SPAN,
     TABLE_MAX_WIDTH,
     XLINK_NS,
-    ExtractionError,
-    TableBlock,
-    extract_article,
-    render_fb2,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"

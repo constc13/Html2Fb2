@@ -6,7 +6,8 @@ import pytest
 from lxml import etree
 
 from html2fb2.cli import main
-from html2fb2.convert import FB2_NS, FetchError
+from html2fb2.convert import FetchError
+from html2fb2.settings import FB2_NS
 
 FIXTURE_HTML = (Path(__file__).parent / "fixtures" / "pytex_article.html").read_text(
     encoding="utf-8"

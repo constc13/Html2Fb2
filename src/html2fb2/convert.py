@@ -44,7 +44,6 @@ from html2fb2.extract import (
     extract_article,
 )
 from html2fb2.fetch import (
-    _CrawlSession,
     _display_url,
     _fetch_html_with_final_url,
     _load_source_html,
@@ -62,17 +61,6 @@ from html2fb2.model import (
     Text,
 )
 from html2fb2.render import render_book_fb2, render_fb2
-
-# Facade re-exports used by tests and the CLI (read-only snapshots; live values
-# are read dynamically from settings by the implementation modules).
-FB2_NS = settings.FB2_NS
-XLINK_NS = settings.XLINK_NS
-NEUTRAL_AUTHOR = settings.NEUTRAL_AUTHOR
-TABLE_MAX_SPAN = settings.TABLE_MAX_SPAN
-TABLE_MAX_WIDTH = settings.TABLE_MAX_WIDTH
-IMAGE_MAX_BYTES = settings.IMAGE_MAX_BYTES
-GITHUB_API_MAX_METADATA_BYTES = settings.GITHUB_API_MAX_METADATA_BYTES
-HABR_PAGE_HOSTS = settings.HABR_PAGE_HOSTS
 
 
 def _build_book(
