@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import difflib
 import re
 from datetime import date
@@ -1202,6 +1203,46 @@ def test_code_block_leading_spaces_become_nbsp_and_round_trip() -> None:
         for stanza in poem_stanzas(root.xpath(".//fb:poem", namespaces=NS)[0])
     )
     assert reconstructed == source
+
+
+def test_harness_reliability_diagram_renders_as_embedded_image() -> None:
+    source = load_fixture("harness_schema4_diagram.txt").rstrip("\n")
+    article = Article(
+        title="Code",
+        author="Author",
+        published=None,
+        published_text="",
+        lang="ru",
+        genre="comp_programming",
+        source_url="https://example.com/code",
+        annotation=None,
+        blocks=[CodeBlock(source)],
+    )
+    xml = render_fb2(article)
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    assert root.xpath(".//fb:poem", namespaces=NS) == []
+    assert source.splitlines()[0] not in "".join(
+        root.xpath("./fb:body//text()", namespaces=NS)
+    )
+    images = root.xpath("./fb:body//fb:image", namespaces=NS)
+    assert len(images) == 1
+    assert images[0].get("alt") == "Схема 4. Как падает надёжность прогона"
+    href = images[0].get(f"{{{XLINK_NS}}}href")
+    assert href is not None and href.startswith("#img-")
+    # The embedded image is the exact supplied diagram asset.
+    asset = (
+        Path(__file__).parents[1]
+        / "src"
+        / "html2fb2"
+        / "assets"
+        / "schema4-run-reliability.png"
+    )
+    assert asset.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    binaries = root.xpath(f"./fb:binary[@id=$id]", namespaces=NS, id=href[1:])
+    assert len(binaries) == 1
+    assert binaries[0].get("content-type") == "image/png"
+    assert base64.b64decode(binaries[0].text or "") == asset.read_bytes()
 
 
 def test_leading_blank_lines_and_empty_code_blocks_emit_nothing() -> None:

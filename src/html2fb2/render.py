@@ -6,8 +6,10 @@ import base64
 import hashlib
 import unicodedata
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
+from functools import lru_cache
+from pathlib import Path
 
 from lxml import etree
 
@@ -538,6 +540,57 @@ def _append_code_poem(
             code.text = line
 
 
+_ASSETS_DIR = Path(__file__).with_name("assets")
+_DIAGRAM_ASSET = "schema4-run-reliability.png"
+_DIAGRAM_ALT = "Схема 4. Как падает надёжность прогона"
+
+
+@lru_cache(maxsize=None)
+def _asset_bytes(name: str) -> bytes:
+    return (_ASSETS_DIR / name).read_bytes()
+
+
+def _code_block_image(block: CodeBlock) -> Image | None:
+    """Render the book's reliability diagram as the supplied PNG image.
+
+    The FB2 reader collapses runs of spaces, losing the column alignment of
+    space-padded ASCII diagrams. This exact diagram is therefore embedded as a
+    pre-rendered image; all other code blocks keep the text/poem layout.
+    """
+    normalized = block.text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    has_title = "Вероятность успеха всего прогона" in lines
+    has_groups = all(
+        any(line.startswith(f"p = {value} ") for line in lines)
+        for value in ("0,999", "0,99", "0,95", "0,90")
+    )
+    if not (
+        has_title
+        and has_groups
+        and sum(1 for line in lines if line.strip()) == 17
+        and any(line.lstrip().startswith("n=200 ") for line in lines)
+    ):
+        return None
+    return Image(
+        src=f"asset://html2fb2/{_DIAGRAM_ASSET}",
+        alt=_DIAGRAM_ALT,
+        data=_asset_bytes(_DIAGRAM_ASSET),
+        content_type="image/png",
+    )
+
+
+def _apply_block_overrides(blocks: Sequence[Block]) -> list[Block]:
+    result: list[Block] = []
+    for block in blocks:
+        if isinstance(block, CodeBlock):
+            image = _code_block_image(block)
+            if image is not None:
+                result.append(image)
+                continue
+        result.append(block)
+    return result
+
+
 def _render_block(parent: etree._Element, block: Block) -> None:
     if isinstance(block, Image):
         _render_image_block(parent, block)
@@ -635,7 +688,8 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     """Render an extracted article as an FB2 2.1 XML string."""
     if not article.title.strip():
         raise ConversionError("Нельзя сформировать FB2 без названия статьи")
-    sections = _split_sections(article.blocks)
+    blocks = _apply_block_overrides(article.blocks)
+    sections = _split_sections(blocks)
     if not sections:
         raise ConversionError("В статье нет содержимого для FB2")
 
@@ -665,20 +719,20 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     body = etree.SubElement(root, _qn("body"))
     body_title = etree.SubElement(body, _qn("title"))
     etree.SubElement(body_title, _qn("p")).text = article.title
-    if _has_section_anchors(article.blocks):
-        for heading, blocks in _split_anchored_sections(article.blocks):
+    if _has_section_anchors(blocks):
+        for heading, section_blocks in _split_anchored_sections(blocks):
             level = heading.level if heading is not None else 2
-            node = _build_anchored_node(blocks, heading=heading, level=level)
+            node = _build_anchored_node(section_blocks, heading=heading, level=level)
             _render_node_section(body, node)
     else:
-        for section_title, blocks in sections:
+        for section_title, section_blocks in sections:
             section = etree.SubElement(body, _qn("section"))
             if section_title is not None:
                 title_element = etree.SubElement(section, _qn("title"))
                 etree.SubElement(title_element, _qn("p")).text = section_title
-            for block in blocks:
+            for block in section_blocks:
                 _render_block(section, block)
-    _append_binaries(root, _collect_binaries([article.blocks]))
+    _append_binaries(root, _collect_binaries([blocks]))
 
     return _serialize_fb2(root)
 
@@ -689,6 +743,10 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
         raise ConversionError("Нельзя сформировать FB2 без названия книги")
     if not book.chapters:
         raise ConversionError("В книге нет частей для FB2")
+    chapters = [
+        replace(chapter, blocks=_apply_block_overrides(chapter.blocks))
+        for chapter in book.chapters
+    ]
 
     root = etree.Element(_qn("FictionBook"), nsmap={None: settings.FB2_NS, "xlink": settings.XLINK_NS})
 
@@ -714,7 +772,7 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
     body = etree.SubElement(root, _qn("body"))
     body_title = etree.SubElement(body, _qn("title"))
     etree.SubElement(body_title, _qn("p")).text = book.title
-    for part, chapter in enumerate(book.chapters, 1):
+    for part, chapter in enumerate(chapters, 1):
         section = etree.SubElement(body, _qn("section"))
         section.set("id", _chapter_anchor(part))
         chapter_title = etree.SubElement(section, _qn("title"))
@@ -767,7 +825,7 @@ def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
             if not blocks:
                 etree.SubElement(nested_section, _qn("p"))
     _append_binaries(
-        root, _collect_binaries([chapter.blocks for chapter in book.chapters])
+        root, _collect_binaries([chapter.blocks for chapter in chapters])
     )
 
     return _serialize_fb2(root)
