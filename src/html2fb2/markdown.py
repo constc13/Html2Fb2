@@ -6,7 +6,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from html import escape as _html_escape
+from html import escape as _html_escape, unescape as _html_unescape
 from urllib.parse import unquote
 
 from html2fb2.text import _normalize_space
@@ -32,9 +32,18 @@ def _md_plain_text(text: str) -> str:
     return _normalize_space(value)
 
 
+def _md_heading_slug_text(text: str) -> str:
+    """Return visible heading text without image alt text or inline markup."""
+    rendered = _md_inline(
+        text, lambda kind, _href: "#" if kind == "image" else None
+    )
+    value = re.sub(r"<[^>]*>", "", rendered)
+    return _normalize_space(_html_unescape(value))
+
+
 def _github_heading_slug(text: str) -> str:
     """Return a deterministic GitHub-style heading slug."""
-    value = _md_plain_text(text).lower()
+    value = _md_heading_slug_text(text).lower()
     chars: list[str] = []
     for char in value:
         if char in "-_" or char.isspace():

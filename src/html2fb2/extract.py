@@ -18,6 +18,7 @@ from html2fb2.model import (
     Block,
     ChapterLink,
     CodeBlock,
+    Image,
     Inline,
     Link,
     ListBlock,
@@ -535,7 +536,7 @@ def _has_inline_content(nodes: list[Inline]) -> bool:
         if isinstance(node, Text):
             if re.search(r"\w", node.text):
                 return True
-        elif isinstance(node, Link):
+        elif isinstance(node, (Link, Image)):
             return True
         elif isinstance(node, _INLINE_WRAPPERS) and _has_inline_content(node.children):
             return True
@@ -574,6 +575,17 @@ def _is_orphan_link_tail(text: str) -> bool:
     )
 
 
+def _has_surviving_inline_content(
+    nodes: Sequence[Inline | _RemovedLink], start: int
+) -> bool:
+    for node in nodes[start:]:
+        if node is _REMOVED_LINK:
+            continue
+        if _has_inline_content([node]):
+            return True
+    return False
+
+
 def _cleanup_orphan_punctuation(
     nodes: Sequence[Inline | _RemovedLink],
 ) -> list[Inline]:
@@ -590,8 +602,10 @@ def _cleanup_orphan_punctuation(
     links and a separator plus surviving text follows, the separator is
     dropped; the opener is kept only if its matching closer remains in the
     surviving text, otherwise the opener is dropped so no unbalanced bracket
-    remains. Other text, including unmatched bracket combinations, stays
-    intact.
+    remains. When a separator after the removed links is consumed and a
+    surviving non-text inline follows, the opener is kept and preceding text is
+    separated from that inline by a single space unless it ends with an opener.
+    Other text, including unmatched bracket combinations, stays intact.
     """
     resolved: list[Inline | _RemovedLink] = []
     for node in nodes:
@@ -599,6 +613,8 @@ def _cleanup_orphan_punctuation(
             resolved.append(_REMOVED_LINK)
         elif isinstance(node, Text):
             resolved.append(Text(node.text))
+        elif isinstance(node, Image):
+            resolved.append(node)
         else:
             had_removed = _contains_removed_link(node.children)
             children = _cleanup_orphan_punctuation(node.children)
@@ -666,7 +682,15 @@ def _cleanup_orphan_punctuation(
                 changed = True
                 continue
             break
-        if (
+        surviving_after_separator = (
+            not next_text
+            and _has_surviving_inline_content(resolved, index + 2)
+        )
+        if surviving_after_separator:
+            if prev_text and prev_text[-1] not in _ORPHAN_BRACKET_PAIRS:
+                prev_text += " "
+            changed = True
+        elif (
             prev_text
             and prev_text[-1] in _ORPHAN_BRACKET_PAIRS
             and next_text.startswith((",", ";"))

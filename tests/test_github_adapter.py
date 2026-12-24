@@ -1053,3 +1053,91 @@ def test_github_raw_cross_host_redirect_root_readme_is_unavailable(
         "Недоступен документ" in warning and "неразрешённый" in warning
         for warning in result.warnings
     )
+
+
+def test_github_readme_heading_anchors_preserve_underscores_and_skip_image_alt() -> None:
+    readme = (
+        "# README\n\n"
+        "[Первый](#foo_bar)\n\n"
+        "[Повтор](#foo_bar-1)\n\n"
+        "[Код](#bar_baz)\n\n"
+        "[Установка](#установка)\n\n"
+        "## foo_bar\n\n"
+        "Текст первого раздела.\n\n"
+        "## foo_bar\n\n"
+        "Текст повторного раздела.\n\n"
+        "## `bar_baz`\n\n"
+        "Текст раздела с кодом.\n\n"
+        "## ![logo](logo.png) Установка\n\n"
+        "Текст установки.\n"
+    )
+    records: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == f"{RAW}/README.md":
+            return httpx.Response(
+                200,
+                text=readme,
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client)
+
+    validate_against_xsd(result.xml)
+    assert _review_reference_errors(result.xml) == []
+    root = parse_fb2(result.xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    anchor_prefix = _github_doc_anchor_prefix("README.md")
+    expected_titles = [
+        (f"{anchor_prefix}foo_bar", "foo_bar"),
+        (f"{anchor_prefix}foo_bar-1", "foo_bar"),
+        (f"{anchor_prefix}bar_baz", "bar_baz"),
+        (f"{anchor_prefix}установка", "Установка"),
+    ]
+    expected_ids = [anchor_id for anchor_id, _title in expected_titles]
+    hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
+    internal_hrefs = [href for href in hrefs if href.startswith("#")]
+    assert internal_hrefs == [f"#{anchor_id}" for anchor_id in expected_ids]
+    section_ids = body.xpath(".//fb:section/@id", namespaces=NS)
+    assert len(section_ids) == len(set(section_ids))
+    for anchor_id, expected_title in expected_titles:
+        assert section_ids.count(anchor_id) == 1
+        sections = body.xpath(
+            f".//fb:section[@id='{anchor_id}']", namespaces=NS
+        )
+        assert len(sections) == 1
+        title_text = normalize_text(
+            "".join(sections[0].xpath("./fb:title//text()", namespaces=NS))
+        )
+        assert title_text == expected_title
+    body_text = normalize_text("".join(body.itertext()))
+    assert "Текст раздела с кодом." in body_text
+    assert "Текст установки." in body_text
+    assert records == [f"{RAW}/README.md"]
+
+
+def _review_reference_errors(xml: str) -> list[str]:
+    import importlib.util
+
+    script = (
+        ROOT
+        / ".opencode"
+        / "skills"
+        / "fb-skill"
+        / "scripts"
+        / "validate_fb2.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "validate_fb2_github_review_0022", script
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tree = etree.ElementTree(parse_fb2(xml))
+    return module.check_references(tree)

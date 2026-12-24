@@ -1663,3 +1663,163 @@ def test_habr_repeated_nav_list_preserves_unrelated_punctuation() -> None:
         "700002" in href
         for href in chapter3.xpath(".//fb:a/@xlink:href", namespaces=NS)
     )
+
+
+def test_habr_repeated_nav_list_keeps_spacing_and_brackets_before_surviving_inlines() -> None:
+    from html2fb2.extract import (
+        _ChapterIndex,
+        _article_key,
+        _strip_navigation_list,
+    )
+    from html2fb2.model import ListBlock
+
+    part2_label = "Часть 2. Типы на каждый день"
+    part3_label = "Часть 3. Сужение типов"
+    repeated_items = (
+        '            <li>До <a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, "
+        '<a href="https://example.org/ext-link">Ссылка</a></li>\n'
+        '            <li>A (<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, "
+        '<a href="https://example.org/ext-link">Ссылка</a>)</li>\n'
+        '            <li>До <a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        f"{part3_label}</a>, <strong>Жирный</strong></li>\n"
+        '            <li>A (<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        f"{part3_label}</a>, <strong>Жирный</strong>)</li>\n"
+        '            <li>До <a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, Текст</li>\n"
+        '            <li>A (<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, Текст)</li>\n"
+        '            <li>Пусто (<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, )</li>\n"
+    )
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a></li>\n",
+        repeated_items,
+        1,
+    )
+    assert repeated_items in part3_html
+
+    article = extract_article(part3_html, PART3_URL)
+    chapter_index = _ChapterIndex(
+        by_part={
+            chapter.part: _article_key(chapter.blog, chapter.article_id)
+            for chapter in article.chapters
+        },
+        article_keys=frozenset(
+            _article_key(chapter.blog, chapter.article_id)
+            for chapter in article.chapters
+        ),
+    )
+    nav_blocks = [
+        block for block in article.blocks if isinstance(block, ListBlock)
+    ]
+    assert len(nav_blocks) == 1
+    stripped = _strip_navigation_list(nav_blocks[0], chapter_index)
+    assert stripped is not None
+    rendered = [
+        _review_inline_rendered_text(item.inlines) for item in stripped.items
+    ]
+    assert rendered == [
+        "До Ссылка",
+        "A (Ссылка)",
+        "До Жирный",
+        "A (Жирный)",
+        "До, Текст",
+        "A (Текст)",
+        "Пусто",
+    ]
+
+
+def test_habr_book_repeated_nav_images_are_embedded_and_image_only_item_kept() -> None:
+    image_a = "https://habrastorage.org/i/test-review-0022.png"
+    image_b = "https://habrastorage.org/i/test-review-0022b.png"
+    png = (FIXTURES / "img_small.png").read_bytes()
+    part2_html = load_fixture("habr_part2.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700001/">'
+        "Часть 1. Основы</a></li>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a></li>\n",
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700001/">'
+        "Часть 1. Основы</a></li>\n"
+        f'            <li><img src="{image_a}" alt="иконка"> Примечание к схеме</li>\n'
+        f'            <li><img src="{image_b}" alt="только иконка"></li>\n',
+        1,
+    )
+    assert part2_html != load_fixture("habr_part2.html")
+    records: list[str] = []
+    base_handler = make_habr_handler(records, overrides={"700002": part2_html})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url in (image_a, image_b):
+            records.append(url)
+            return httpx.Response(
+                200,
+                content=png,
+                headers={"content-type": "image/png"},
+                request=request,
+            )
+        return base_handler(request)
+
+    with make_client(handler) as client:
+        xml = html_to_fb2(PART1_URL, client=client, images=True)
+
+    validate_against_xsd(xml)
+    assert _review_reference_errors(xml) == []
+    root = parse_fb2(xml)
+    chapter2 = top_sections(root)[1]
+    chapter2_text = normalize_text("".join(chapter2.itertext()))
+    assert "Примечание к схеме" in chapter2_text
+    assert "Часть 1. Основы" not in chapter2_text
+    images = chapter2.xpath(".//fb:image", namespaces=NS)
+    assert [image.get("alt") for image in images] == [
+        "иконка",
+        "только иконка",
+    ]
+    binaries = root.xpath("./fb:binary", namespaces=NS)
+    assert len(binaries) == 2
+    assert all(binary.get("content-type") == "image/png" for binary in binaries)
+    assert all(binary.text for binary in binaries)
+    assert image_a in records
+    assert image_b in records
+
+
+def _review_inline_rendered_text(nodes) -> str:
+    from html2fb2.model import Image, Text
+
+    parts: list[str] = []
+    for node in nodes:
+        if isinstance(node, Text):
+            parts.append(node.text)
+        elif isinstance(node, Image):
+            parts.append(node.alt)
+        else:
+            children = getattr(node, "children", None)
+            if children is not None:
+                parts.append(_review_inline_rendered_text(children))
+    return "".join(parts)
+
+
+def _review_reference_errors(xml: str) -> list[str]:
+    import importlib.util
+
+    script = (
+        ROOT
+        / ".opencode"
+        / "skills"
+        / "fb-skill"
+        / "scripts"
+        / "validate_fb2.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "validate_fb2_habr_review_0022", script
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tree = etree.ElementTree(parse_fb2(xml))
+    return module.check_references(tree)

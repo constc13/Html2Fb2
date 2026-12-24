@@ -877,3 +877,60 @@ def test_cli_prints_collected_warnings_on_crawl_error(
     assert "html2fb2: ошибка:" in captured.err
     assert "лимит документов" in captured.err
     assert not output.exists()
+
+
+def test_cli_crawl_unavailable_linked_page_writes_fb2_with_warning_and_keeps_other_content(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    freezetime(monkeypatch)
+    available_url = "https://habr.com/ru/companies/macloud/articles/1076595/"
+    unavailable_url = "https://habr.com/ru/companies/macloud/articles/1076596/"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == SEED_URL:
+            return httpx.Response(
+                200,
+                text=load_fixture("habr_crawl_seed.html"),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        if url == available_url:
+            return httpx.Response(
+                200,
+                text=make_habr_page("1076595", "Статья A", "<p>Текст A.</p>"),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        if url == unavailable_url:
+            return httpx.Response(500, text="server error", request=request)
+        return httpx.Response(404, text="not found", request=request)
+
+    output = tmp_path / "crawl-offline.fb2"
+    mock_client = make_client(handler)
+    monkeypatch.setattr(
+        httpx, "Client", lambda *args, **kwargs: mock_client
+    )
+    exit_code = main([SEED_URL, "-o", str(output), "--crawl"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert output.exists()
+    xml = output.read_text(encoding="utf-8")
+    assert xml.strip()
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    body_text = normalize_text("".join(body.itertext()))
+    assert "Материал недоступен" in body_text
+    assert "Текст A." in body_text
+    assert unavailable_url in body_text
+    body_hrefs = body.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert unavailable_url in body_hrefs
+    assert captured.err.strip()
+    assert "html2fb2: предупреждение:" in captured.err
+    assert "Недоступна страница" in captured.err
+    assert unavailable_url in captured.err
