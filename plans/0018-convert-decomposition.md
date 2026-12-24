@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-24
-- **Статус:** in-progress
+- **Статус:** done
 - **Remote:** `constc13/Html2Fb2`
 - **Основание:** раздел «Остаточные замечания / follow-up» в `HANDOFF.md`
   после планов 0016–0017
@@ -142,3 +142,33 @@
 - Любые поведенческие изменения (в том числе закрытие residual-пунктов
   `HANDOFF.md`, отмеченных выше как принятые).
 - Покрытие модульных границ публичными контрактами/`__all__` — по минимуму.
+
+## Результат
+
+- Реализовано в PR #15 (rebase-merge `7e3ce59`): `convert.py` 5553 → 465
+  строк; модули `settings.py` (74), `errors.py` (30), `model.py` (148),
+  `text.py` (105), `fetch.py` (~530, дедуп `fetch_text`/`fetch_bytes` в
+  `_fetch_raw`), `markdown.py` (593), `extract.py` (1143) + `html_blocks.py`
+  (979), `render.py` (622), `images.py` (397), `crawl.py` (772); циклов
+  импортов нет; константы читаются динамически (`settings.X`).
+- Отступления от буквального списка модулей плана (зафиксированы в PR):
+  заведены `text.py` и `html_blocks.py` для ацикличности и лимита ≤1400;
+  `_normalize_image_url` переехал в `images.py`, `_chapter_anchor` остался
+  в `extract.py` — переносы без правок.
+- Побайтовая нейтральность подтверждена дважды: хеш-слепок `html_to_fb2` на
+  всех `tests/fixtures/*.html` против базы `a843582` — IDENTICAL (включая
+  штатные `ExtractionError`/`FetchError`), дифференциальная проба
+  база↔HEAD по 21 сетевому сценарию `MockTransport` — совпали все; все 215
+  определений перенесены 1-в-1.
+- Проверки: `uv run --no-sync pytest -q` → 237 passed, 1 skipped (235 базы
+  + 2 регресс-теста декодирования) на HEAD и на промежуточных коммитах;
+  CI `tests` + `posix` зелёные; `uv lock --check`, `git diff --check` по
+  диапазону чисты; live: одиночная статья — XSD VALID.
+- Sparring: Coder `opencode-go/deepseek-v4.1-flash` ×2 итерации; Reviewer
+  `opencode-go/minimax-m3.1-flash` — раунд 1 `CHANGES_REQUESTED` (blocker:
+  дедуп менял тип ошибки декодирования; закрыт в `0a54ef1`), раунд 2
+  `ACCEPT` (4 minor).
+- Остаточные minors (приняты, в `HANDOFF.md`): `ruff F401` на реэкспортах
+  фасада при будущем lint-гейте (`__all__`); аннотация `list[Inline]` у
+  `_iter_inline_links`; тексты внутренних `RuntimeError`; усиление
+  `match="Некорректный URL"` в регресс-тесте.
