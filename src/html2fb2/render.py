@@ -7,7 +7,6 @@ import hashlib
 import unicodedata
 from collections.abc import Iterator, Sequence
 from datetime import date
-from urllib.parse import urlsplit, urlunsplit
 
 from lxml import etree
 

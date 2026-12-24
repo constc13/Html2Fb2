@@ -10,8 +10,6 @@ import pytest
 from lxml import etree
 
 from html2fb2.convert import (
-    FB2_NS,
-    XLINK_NS,
     Article,
     Book,
     ExtractionError,
@@ -24,6 +22,7 @@ from html2fb2.convert import (
     render_fb2,
     save_fb2,
 )
+from html2fb2.settings import FB2_NS, XLINK_NS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 ROOT = Path(__file__).resolve().parents[1]

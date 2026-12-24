@@ -19,6 +19,7 @@ from html2fb2.errors import (
 )
 from html2fb2.extract import (
     _article_key,
+    _iter_inline_links,
     _parse_habr_article_url,
     _parse_habr_bare_article_id,
     extract_article,
@@ -27,7 +28,6 @@ from html2fb2.fetch import (
     _CrawlSession,
     _display_url,
     _use_client,
-    is_http_url,
 )
 from html2fb2.images import _process_images
 from html2fb2.markdown import _markdown_to_html
@@ -35,14 +35,12 @@ from html2fb2.model import (
     Article,
     Block,
     Book,
-    Inline,
     Link,
     ListBlock,
     Paragraph,
     Subtitle,
     TableBlock,
     Text,
-    _INLINE_WRAPPERS,
 )
 from html2fb2.render import render_book_fb2, render_fb2
 
@@ -265,15 +263,6 @@ def _parse_github_doc_link(
     if not normalized.lower().endswith((".md", ".markdown")):
         return None
     return normalized
-
-
-def _iter_inline_links(nodes: Sequence[Inline]) -> Iterator[Link]:
-    for node in nodes:
-        if isinstance(node, Link):
-            yield node
-            yield from _iter_inline_links(node.children)
-        elif isinstance(node, _INLINE_WRAPPERS):
-            yield from _iter_inline_links(node.children)
 
 
 def _iter_block_links(blocks: Sequence[Block]) -> Iterator[Link]:

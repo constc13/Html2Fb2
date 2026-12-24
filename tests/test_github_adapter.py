@@ -7,16 +7,15 @@ import httpx
 import pytest
 from lxml import etree
 
-import html2fb2.convert as convert
+from html2fb2 import settings
 from html2fb2.convert import (
-    FB2_NS,
-    XLINK_NS,
     CrawlLimitError,
     FetchError,
     _parse_github_repo_url,
     convert_source,
     html_to_fb2,
 )
+from html2fb2.settings import FB2_NS, XLINK_NS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 ROOT = Path(__file__).resolve().parents[1]
@@ -439,7 +438,7 @@ def test_github_readme_api_metadata_limit_is_fetch_error(
     records: list[str] = []
     freezetime(monkeypatch)
     api_url = "https://api.github.com/repos/justxor/Harness_ru/readme"
-    oversized = b"{" + b" " * convert.GITHUB_API_MAX_METADATA_BYTES + b"}"
+    oversized = b"{" + b" " * settings.GITHUB_API_MAX_METADATA_BYTES + b"}"
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
