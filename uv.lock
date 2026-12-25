@@ -57,7 +57,6 @@ wheels = [
 
 [[package]]
 name = "html2fb2"
-version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },

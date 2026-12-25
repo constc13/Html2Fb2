@@ -20,6 +20,16 @@ def make_url_file(path: Path, url: str) -> Path:
     return path
 
 
+def test_cli_version_prints_program_and_version(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "html2fb2 0.1.0"
+    assert captured.err == ""
+
+
 def test_cli_url_file_writes_to_default_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
