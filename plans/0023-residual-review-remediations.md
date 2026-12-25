@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-25
-- **Статус:** in-progress
+- **Статус:** done
 - **Remote:** `constc13/Html2Fb2`
 - **Основание:** остаточные замечания после плана 0022 (PR #24, `7c6d423`) и
   закрытия 0022 (PR #25, `d764037`): отложенные находки Standards 5 и 16
@@ -258,3 +258,59 @@ auto-merge (approve пропускается по правилу self-approval),
 - Включение `ruff` может выявить неожиданные F-ошибки на CI: локально
   прогнать `uv run --locked ruff check src tests` на том же lock; `__all__`
   не удалять, чтобы не сломать monkeypatch-швы тестов.
+
+## Результат
+
+- Реализация слита в `main` через PR #26 (squash `41bec7c`); CI `lint`,
+  `posix` и `tests` зелёные (run `51734309217`), `approve` пропущен по
+  правилу self-approval (автор PR — `constc13`). Ветка
+  `fix/0023-review-followups` удалена локально и на remote, `main` обновлён
+  ff-only.
+- Коммиты: `76f1abe` (план), `78b636a` (батч 1, Standards 5), `600eaef`
+  (батч 2, Standards 16), `c48a171` (батч 3, вложенные списки и
+  warnings/fallback Mermaid/схемы 4), `cea9f6b` (батч 4, мелочи 0018 и
+  `compare_text` vs `U+00B7`), `008c144` (батч 5, `ruff`/CI `lint` + 2 minor
+  батча 4).
+- Спарринг (бесплатный режим): Coder всех 5 батчей —
+  `opencode/deepseek-v4.1-flash-free` → `DONE`; Reviewer
+  `opencode/muse-ember-1.1-free`: батчи 1, 2, 5 → `ACCEPT` (0 findings),
+  батч 3 → `CHANGES_REQUESTED` (отступ в `crawl.py`), после фикса `ACCEPT`;
+  батч 4 → `ACCEPT` с 2 minor (кейсы `bool`/не-int для guard'а `max_bytes` и
+  docstring статистики `compare_text`), оба закрыты в батче 5.
+- Standards 5: `_parse_srcset`/`_select_srcset_url` в `html_blocks.py` не
+  делят `srcset` наивно по запятым, допускают ровно один положительный `Nw`
+  или конечный `Nx`, пропускают пустые URL и `data:`, отбрасывают кандидата
+  с невалидным/лишним дескриптором; `w` приоритетнее `x` без `*1000`,
+  максимум по ширине/плотности, ничья — первый кандидат; `<picture>`
+  объединяет `<source srcset>` в порядке документа с `<img srcset>`,
+  `img src` — fallback; добавлен `tests/test_srcset.py` (+тесты).
+- Standards 16: `__version__` в `__init__.py` — единственный источник
+  версии, `[tool.hatch.version]` в `pyproject.toml`, `USER_AGENT` собирается
+  из версии, CLI `--version` печатает `html2fb2 0.1.0`; wheel `METADATA` —
+  `Version: 0.1.0`.
+- Остальные пункты: рекурсивная локализация вложенных `<ul>/<ol>` первого
+  оглавления; опциональный `warnings` в `render_fb2`/`render_book_fb2`,
+  `OSError` → poem-fallback + предупреждение с именем файла для Mermaid и
+  схемы 4; `Sequence[Inline]`, guard `max_bytes` до сетевого запроса, русские
+  внутренние `RuntimeError`, `match="Некорректный URL"`; нормализация
+  `U+00B7`/пробелов только в `compare_text.py` (статистика по
+  нормализованному тексту), `extract_text.py` не изменён; `ruff` 0.17.8 в
+  `dev`, конфиг `E4/E7/E9/F`, `__all__` в `convert.py` (8) и `extract.py`
+  (14), 2 `F541` исправлены, CI job `lint`.
+- Проверки: `uv run --locked pytest -q` → `297 passed, 1 skipped` (+27 к
+  базе 270); `uv run --locked ruff check src tests` → `All checks passed!`;
+  `uv lock --check` и `git diff --check` чистые; wheel `html2fb2-0.1.0`
+  содержит `habr.py`, `mermaid_assets.py`, 12 Mermaid PNG и схему 4.
+- README-only пересборка Harness_ru (2 867 031 байт, 59 `<section id>`) —
+  `validate_fb2.py` → `VALID`: 13 `<image>`/13 `<binary>` побайтово равны
+  ассетам, 55 внутренних ссылок на секции + 13 на изображения, 0 dangling,
+  `flowchart`/`stateDiagram` в `<body>` нет; отличие от прежнего `Out/`-файла
+  (+121 байт) — новая ссылка `harness-tests` в живом README. Живая сборка
+  `--crawl --images` (2 909 421 байт, 62 `<section id>`) также `VALID`,
+  13/13 ассетов и 0 dangling, но 2 Mermaid-блока из дополнительных `.md`
+  репозитория вне реестра штатно остаются poem-текстом (ручная перерисовка
+  вне объёма).
+- Осознанно оставшиеся пункты из раздела «Вне объёма» перенесены в
+  `HANDOFF.md`; закрытые пункты (Standards 5/16, вложенные списки, warnings
+  Mermaid/схемы 4, мелочи 0018, `compare_text`, `ruff`) из остаточных
+  замечаний сняты.
