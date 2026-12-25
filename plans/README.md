@@ -35,4 +35,4 @@
 | 0019 | [Внутренние ссылки оглавления GitHub README в FB2](0019-github-readme-toc.md) | done |
 | 0020 | [Корректное отображение code blocks и таблиц в FB2](0020-fb2-codeblock-layout.md) | done |
 | 0021 | [Отрисовка Mermaid-диаграмм в FB2 картинками](0021-render-mermaid-diagrams.md) | done |
-| 0022 | [Устранение находок двухосевого ревью code-review](0022-review-remediations.md) | in-progress |
+| 0022 | [Устранение находок двухосевого ревью code-review](0022-review-remediations.md) | done |

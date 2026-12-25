@@ -1,9 +1,9 @@
 # HANDOFF — Html2Fb2
 
-- **Дата:** 2026-12-24
-- **Ветка:** `main` (закрытие плана 0021 доставляется веткой `docs/plan-0021-done`)
-- **Последний коммит:** см. `git log -1` (реализация плана 0021 слита PR #22, squash `d3e34ce`)
-- **Рабочее дерево:** на `main` чистое, локальные ветки планов 0021 удалены
+- **Дата:** 2026-12-25
+- **Ветка:** `main` (закрытие плана 0022 доставляется веткой `docs/close-plan-0022`)
+- **Последний коммит:** см. `git log -1` (план 0022 слит PR #24, squash `7c6d423`)
+- **Рабочее дерево:** на `main` чистое, ветки плана 0022 удалены
 - **Пуш:** выполнен; `main` синхронизирован с `origin/main`
 
 ## Выполнено
@@ -29,7 +29,9 @@ README discovery через GitHub API, табличные изображени�
 реализованы и слиты PR #17 (`1a26378`), закрыты `done` в PR #18/#19;
 `0021` (отрисовка всех 12 Mermaid-диаграмм Harness_ru встроенными PNG)
 реализован, слит PR #22 (`d3e34ce`) и закрыт `done` после визуальной
-проверки в FBReader. Все планы 0001–0021 отмечены `done`.
+проверки в FBReader. После PR #24 (`7c6d423`) `0022` (устранение находок
+двухосевого ревью: Spec 1–4, Standards 1–4 и 6–15) реализован и закрыт
+`done`. Все планы 0001–0022 отмечены `done`.
 
 Итоговое поведение сборщика Habr-серий (`src/html2fb2/convert.py`):
 
@@ -147,24 +149,66 @@ README discovery через GitHub API, табличные изображени�
   ссылок без dangling. Визуальная проверка в FBReader выполнена пользователем
   и принята.
 
+План 0022 (done, PR #24, squash `7c6d423` в `main`):
+
+- Spec 1–3: `Image` учитывается как листовой inline (не читает `.children`,
+  сохраняется в пунктах при `--images`), исправлены пробелы вокруг удалённых
+  ссылок/обёрток (`До B`, `A (B)`), GitHub-slug считается по видимому тексту
+  заголовка без `alt` картинок с сохранением `_`; добавлен сквозной офлайн
+  CLI-тест недоступной страницы (`exit_code == 0`, заметка, warning).
+- Standards 1–3: `DEFAULT_TIMEOUT`, `RU_MONTHS`, хосты Habr/GitHub читаются из
+  `settings.*` динамически; добавлены `GITHUB_WEB_HOSTS`, `MD_ANCHOR_ATTR`,
+  `MD_INTERNAL_LINK_ATTR`; `resolve_output_path` учитывает ОС; CI-job `posix`
+  запускает полный `pytest -q`.
+- Standards 6–15: удалены `preserve_image_alt`/`_image_alt_text` и
+  `_SourceAdapter`; `_markdown_to_html` → `str`; `_chapter_anchor` в
+  `model.py`, `_normalize_image_url` в `fetch.py`; выделен
+  `src/html2fb2/habr.py` (~874 строки), `extract.py` (~318 строк) оставлен
+  фасадом generic/Tilda с реэкспортами Habr; общий FIFO BFS
+  `_run_bfs_articles` (PEP 695), `_collect_unique_authors`,
+  `_process_images_if_enabled`; общий redirect-стриминг
+  `fetch._stream_get_redirects` с `.strip()` у `Location` и `_display_url`
+  в warnings; тестовые хелперы в `tests/conftest.py`/`tests/helpers.py`
+  (кэш XSD-схемы, загрузка скриптов `fb-skill` через `sys.modules` без
+  `sys.path`).
+- Спарринг: Coder `opencode-go/deepseek-v4.1-flash` ×5 → `DONE`; Reviewer
+  батчей 1–4 `opencode-go/minimax-m3.1-flash` → `ACCEPT` (5, 2, 1 и 2 minor),
+  батч 5 после недельного лимита OpenCode Go — бесплатный режим,
+  `opencode/muse-ember-1.1-free` → `ACCEPT` (0 findings); два minor батча 4
+  (пустая строка в `habr.py`, PEP 695 в `_run_bfs_articles`) закрыты в
+  батче 5.
+- Проверки: `uv run --locked pytest -q` → 270 passed, 1 skipped; CI `tests` +
+  `posix` (полный suite на Ubuntu) зелёные (run `51728583769`); побайтовые
+  слепки 11 офлайн-сценариев — 11/11; wheel содержит `habr.py`,
+  `mermaid_assets.py`, 12 Mermaid PNG и схему 4; книга Harness_ru — `VALID`,
+  13 `<image>`/13 `<binary>` побайтово равны ассетам, 55 внутренних ссылок
+  на секции + 13 на изображения без dangling; живая сборка `--crawl --images`
+  побайтово равна `origin/main` до 0022.
+
 ## Ключевые файлы
 
 - `src/html2fb2/convert.py` — фасад и пайплайн (~465 строк): `save_fb2`,
   `convert_source`, `html_to_fb2`, сборка Habr-книги (`_build_book`) и
   реэкспорт имён, импортируемых CLI/тестами.
 - `src/html2fb2/settings.py` / `errors.py` — константы (лимиты, хосты,
-  namespace'ы) и семейство `ConversionError`; весь код читает их динамически
-  как `settings.X`, монкейпатчи тестов — на `html2fb2.settings`.
+  namespace'ы, `GITHUB_WEB_HOSTS`, `MD_ANCHOR_ATTR`, `MD_INTERNAL_LINK_ATTR`)
+  и семейство `ConversionError`; весь код читает их динамически как
+  `settings.X`, монкейпатчи тестов — на `html2fb2.settings`.
 - `src/html2fb2/model.py`, `text.py`, `markdown.py`, `extract.py`
-  (+ `html_blocks.py`), `render.py`, `fetch.py`, `images.py`, `crawl.py` —
-  модель, текст/даты, markdown-конвертер, HTML-extraction, FB2-рендер,
-  загрузка/обход (`_CrawlSession`, шов `html2fb2.fetch.fetch_html`),
-  image-пайплайн, адаптеры источников.
+  (+ `habr.py`, `html_blocks.py`), `render.py`, `fetch.py`, `images.py`,
+  `crawl.py` — модель (включая `_chapter_anchor`), текст/даты,
+  markdown-конвертер, HTML-extraction (generic/Tilda в `extract.py`,
+  Habr/серии/навигация в `habr.py`), FB2-рендер, загрузка/обход
+  (`_CrawlSession`, `_stream_get_redirects`, `_run_bfs_articles`), общий
+  image-пайплайн (`_process_images_if_enabled`), адаптеры источников.
 - `src/html2fb2/cli.py` — флаги `--crawl`, `--images`, `--image-host`.
-- `tests/test_habr.py` — 47 тестов по Habr-сценарию (офлайн, `MockTransport`).
+- `tests/test_habr.py` — 49 тестов по Habr-сценарию (офлайн, `MockTransport`).
 - `tests/test_github_adapter.py`, `test_habr_crawl.py`, `test_images.py`,
   `test_cli_expansion.py` — тесты расширения источников, follow-up'ов
   0016/0017/0018, якорей 0019 и рендера 0020 (офлайн).
+- `tests/conftest.py`, `tests/helpers.py` — общие тестовые хелперы (кэш
+  XSD-схемы, загрузка скриптов `fb-skill` через `sys.modules` без
+  `sys.path`), план 0022.
 - `tests/fixtures/habr_part1.html`, `habr_part2.html`, `habr_part3.html`,
   `habr_single.html`, `github_readme.md`, `harness_schema4_diagram.txt` —
   локальные fixtures.
@@ -173,22 +217,29 @@ README discovery через GitHub API, табличные изображени�
 - `src/html2fb2/mermaid_assets.py` (реестр 12 SHA-256 → PNG + `alt`),
   `src/html2fb2/assets/mermaid/*.png` (12), `tests/test_mermaid_assets.py`,
   `tests/fixtures/harness_mermaid_readme.md` — план 0021 (в `main`, PR #22).
-- `plans/0004-review-remediations.md` … `plans/0021-render-mermaid-diagrams.md` —
-  планы 0004–0021 со статусом `done` и разделами «Результат»;
+- `plans/0004-review-remediations.md` … `plans/0022-review-remediations.md` —
+  планы 0004–0022 со статусом `done` и разделами «Результат»;
   `plans/0003-karmannaya-kniga-typescript.md` — критерий про список частей
   уточнён.
 
 ## Проверки
 
-- На `main` (`d3e34ce`, PR #22): `uv run pytest -q` → `257 passed, 1 skipped`;
-  CI `tests` + `posix` зелёные (run `51556633252`); `uv lock --check` и
-  `git diff --check` чистые; книга Harness_ru — `validate_fb2.py` → `VALID`,
-  XSD валидна, 13 `<image>`/13 `<binary>`, 55 внутренних ссылок без dangling,
-  визуальная проверка в FBReader пройдена.
-- Офлайн-проверки на Windows; полный suite на Linux не выполняется —
-  `test_resolve_output_path_directory_with_trailing_separator` ждёт
-  Windows-разделитель; CI-job `posix` поэтому запускает только
-  `tests/test_fb_skill_scripts.py` → `14 passed`.
+- На `main` (`7c6d423`, PR #24): `uv run pytest -q` → `270 passed, 1 skipped`
+  (Windows; skip — POSIX file mode check в `test_fb_skill_scripts.py`);
+  CI `tests` + `posix` зелёные (run `51728583769`); `uv lock --check` и
+  `git diff --check` чистые; пересобранная книга Harness_ru — `validate_fb2.py`
+  → `VALID`, XSD валидна, 13 `<image>`/13 `<binary>` побайтово равны ассетам,
+  55 внутренних ссылок на секции + 13 на изображения без dangling; живая
+  сборка с `--crawl --images` побайтово совпала с `origin/main` до 0022.
+- Офлайн-проверки на Windows; полный suite на Linux выполняется в CI-job
+  `posix` (Ubuntu, `uv run --locked pytest -q`) с батча 2 плана 0022 и
+  зелёный в PR #24.
+- Проверки плана 0022: побайтовые слепки 11 офлайн-сценариев (SHA-256 XML,
+  warnings, журнал URL) — батчи 3 и 5 и финальный слепок 11/11 (в батче 4
+  единственное отличие — ожидаемый успех redirect-цепочки после `.strip()`);
+  список nodeid `--collect-only` в батче 5 совпал 1-в-1 (271); XSD-кэш
+  `misses=1` при отрицательном контроле; wheel содержит `habr.py`,
+  `mermaid_assets.py`, 12 Mermaid PNG и схему 4.
 - Живые проверки плана 0016: `html2fb2 <Habr 1076594> --images` → 2 `<binary>`,
   `validate_fb2.py` → `VALID`; `html2fb2 https://github.com/justxor/Harness_ru
   --crawl --images` → `VALID` (пропущенные SVG/внешние — warnings в stderr).
@@ -280,6 +331,12 @@ README discovery через GitHub API, табличные изображени�
   (два кодовых minor: имя теста `images=True`, guard отсутствующего PNG) —
   Coder `opencode-go/deepseek-v4.1-flash` (1 итерация) → `DONE`, Reviewer
   `opencode-go/minimax-m3.1-flash` → `ACCEPT` (неблокирующие minor).
+- План 0022: 5 батчей, Coder `opencode-go/deepseek-v4.1-flash` (по 1 итерации)
+  → `DONE`; Reviewer батчей 1–4 `opencode-go/minimax-m3.1-flash` → `ACCEPT`
+  (5, 2, 1 и 2 minor); батч 5 — платный запуск упёрся в недельный лимит
+  OpenCode Go, по команде пользователя бесплатный режим,
+  `opencode/muse-ember-1.1-free` → `ACCEPT` (0 findings); два minor батча 4
+  закрыты в батче 5.
 
 ## Остаточные замечания / follow-up
 
@@ -295,7 +352,7 @@ README discovery через GitHub API, табличные изображени�
   `RuntimeError` (внутренние инварианты); в регресс-тесте декодирования
   можно закрепить `match="Некорректный URL"`.
 - Поддержка прочих сайтов, произвольных GitHub-страниц (не корень репо),
-  авторизованного контента и видео — вне объёма планов 0003–0020.
+  авторизованного контента и видео — вне объёма планов 0003–0022.
 - Замена схемы 4 идёт по сигнатуре текста code block (заголовок, четыре
   группы `p = …`, 17 непустых строк): при заметном изменении диаграммы в
   исходном README замена перестанет срабатывать и блок вернётся к poem-выводу
@@ -309,6 +366,9 @@ README discovery через GitHub API, табличные изображени�
   Mermaid в `<body>` проверено независимым гейтом и тестом `images=False`).
   При изменении Mermaid в живом README перерисовывать изменившиеся PNG и
   обновлять `mermaid_assets.py`.
+- Вне объёма плана 0022: `srcset` (Standards 5) и `USER_AGENT`/версия
+  (Standards 16); прежние follow-up (`compare_text` vs `U+00B7`, настройка
+  `ruff`) остаются актуальными.
 
 ## Среда
 
