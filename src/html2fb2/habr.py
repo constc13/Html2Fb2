@@ -410,6 +410,7 @@ def _extract_habr_article(
         chapters=chapters,
     )
 
+
 @dataclass(frozen=True, slots=True)
 class _ChapterIndex:
     """Precomputed chapter mapping and article keys for inline link checks."""

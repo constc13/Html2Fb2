@@ -8,7 +8,6 @@ import posixpath
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TypeVar
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
@@ -472,12 +471,7 @@ def _unavailable_article(
     )
 
 
-_ItemT = TypeVar("_ItemT")
-_KeyT = TypeVar("_KeyT")
-_PreloadedT = TypeVar("_PreloadedT")
-
-
-def _run_bfs_articles(
+def _run_bfs_articles[_ItemT, _KeyT, _PreloadedT](
     queue: list[tuple[_ItemT, int, _PreloadedT | None]],
     scheduled: set[_KeyT],
     *,

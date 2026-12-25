@@ -25,10 +25,8 @@ from html2fb2.settings import (
     XLINK_NS,
 )
 
-FIXTURES = Path(__file__).parent / "fixtures"
-ROOT = Path(__file__).resolve().parents[1]
-XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
-XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
+from helpers import load_fixture, normalize_text, parse_fb2, validate_against_xsd
+
 NS = {"fb": FB2_NS, "xlink": XLINK_NS}
 
 PYTEX_URL = (
@@ -93,17 +91,6 @@ EXPECTED_LINKS = [
         "code-review",
     ),
 ]
-
-def load_fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8")
-
-
-def parse_fb2(xml: str) -> etree._Element:
-    return etree.fromstring(xml.encode("utf-8"))
-
-
-def normalize_text(text: str) -> str:
-    return " ".join(text.split())
 
 
 def restore_leading_pad(line: str) -> str:
@@ -244,21 +231,6 @@ def fb2_code_block_texts(root: etree._Element) -> list[str]:
     walk(root)
     flush()
     return blocks
-
-
-def validate_against_xsd(xml: str) -> None:
-    if not XSD_PATH.exists():
-        pytest.skip("FB2 XSD schema is not available")
-    fb2_doc = etree.parse(str(XSD_PATH))
-    if XLINK_XSD_PATH.exists():
-        xs_ns = "http://www.w3.org/2001/XMLSchema"
-        xlink_import = etree.Element(f"{{{xs_ns}}}import")
-        xlink_import.set("namespace", XLINK_NS)
-        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
-        fb2_doc.getroot().insert(0, xlink_import)
-    schema = etree.XMLSchema(fb2_doc)
-    root = parse_fb2(xml)
-    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
 
 
 @pytest.fixture(scope="module")

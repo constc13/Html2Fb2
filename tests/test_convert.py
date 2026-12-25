@@ -22,14 +22,12 @@ from html2fb2.convert import (
 )
 from html2fb2.settings import FB2_NS, XLINK_NS
 
+from helpers import make_client
+
 FIXTURES = Path(__file__).parent / "fixtures"
 FIXTURE_HTML = (FIXTURES / "pytex_article.html").read_text(encoding="utf-8")
 FIXTURE_HTML_PATH = FIXTURES / "pytex_article.html"
 ARTICLE_URL = "https://pytex.school/blog/agent-ready-repository?utm_source=test"
-
-
-def make_client(handler) -> httpx.Client:
-    return httpx.Client(transport=httpx.MockTransport(handler))
 
 
 def test_version() -> None:
