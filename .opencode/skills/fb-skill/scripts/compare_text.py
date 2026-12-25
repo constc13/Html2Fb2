@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Compare text content of two FB2 files to detect text loss or unintended changes.
 
-Extracts pure text from both files and shows a unified diff.
+Extracts pure text from both files and shows a unified diff. Before comparing,
+the extracted lines are normalized for layout only: the visible U+00B7 (middle
+dot) placeholder becomes a space, whitespace runs collapse, and line edges are
+trimmed. extract_text.py output itself is unchanged.
 Exit code: 0 if identical, 1 if different, 2 on error.
 """
 
@@ -13,11 +16,29 @@ import difflib
 # Import extract_text from sibling module
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
-from extract_text import extract_text
+from extract_text import extract_text  # noqa: E402
+
+
+def _normalize_lines(text):
+    """Normalize extracted lines for comparison without touching extract_text.
+
+    Replaces the visible U+00B7 placeholder with a space, collapses whitespace
+    runs, trims line edges, and keeps one newline per line for the diff.
+    """
+    lines = []
+    for line in text.splitlines():
+        normalized = " ".join(line.replace("\u00b7", " ").split())
+        lines.append(normalized + "\n")
+    return lines
 
 
 def compare_files(file1, file2):
-    """Compare text content of two FB2 files. Returns (is_identical, diff_text, stats)."""
+    """Compare text content of two FB2 files. Returns (is_identical, diff_text, stats).
+
+    Comparison normalizes U+00B7 layout placeholders to spaces and collapses
+    whitespace/trims line edges, so rendering layout differences are ignored
+    while real text changes still produce a diff.
+    """
     # Extract text from both files
     buf1 = io.StringIO()
     buf2 = io.StringIO()
@@ -25,8 +46,8 @@ def compare_files(file1, file2):
     extract_text(file1, buf1)
     extract_text(file2, buf2)
 
-    lines1 = buf1.getvalue().splitlines(keepends=True)
-    lines2 = buf2.getvalue().splitlines(keepends=True)
+    lines1 = _normalize_lines(buf1.getvalue())
+    lines2 = _normalize_lines(buf2.getvalue())
 
     # Compute diff
     diff = list(difflib.unified_diff(
@@ -41,8 +62,8 @@ def compare_files(file1, file2):
     removed = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
 
     # Character-level stats
-    text1 = buf1.getvalue()
-    text2 = buf2.getvalue()
+    text1 = "".join(lines1)
+    text2 = "".join(lines2)
     char_diff = len(text2) - len(text1)
 
     stats = {

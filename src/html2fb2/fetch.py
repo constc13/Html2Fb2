@@ -466,6 +466,16 @@ class _CrawlSession:
         max_bytes: int | None = None,
         count_in_budget: bool = False,
     ) -> tuple[bytes, str, str | None] | None:
+        if not count_in_budget and (
+            max_bytes is None
+            or isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or max_bytes <= 0
+        ):
+            raise RuntimeError(
+                "Внутренняя ошибка: при count_in_budget=False требуется "
+                "положительный целый max_bytes"
+            )
         display_url = _display_url(url)
         headers = {
             "User-Agent": settings.USER_AGENT,
@@ -510,11 +520,7 @@ class _CrawlSession:
                         total += len(chunk)
                         # API metadata has its own limit and is not counted in the
                         # HTML/Markdown crawl byte budget.
-                        if max_bytes is None:
-                            raise RuntimeError(
-                                "max_bytes must be set when count_in_budget is False"
-                            )
-                        if total > max_bytes:
+                        if max_bytes is not None and total > max_bytes:
                             raise FetchError(
                                 "Превышен лимит метаданных GitHub API "
                                 f"({max_bytes // (1024 * 1024)} MiB): {display_url}"
@@ -594,6 +600,8 @@ class _CrawlSession:
             count_in_budget=False,
         )
         if result is None:
-            raise RuntimeError("fetch_bytes did not receive a response body")
+            raise RuntimeError(
+                "Внутренняя ошибка: fetch_bytes не получил тело ответа"
+            )
         raw, final_url, _encoding = result
         return raw, final_url

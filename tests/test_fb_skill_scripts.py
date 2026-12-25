@@ -13,6 +13,8 @@ from helpers import load_fb_script
 cleanup_fb2 = load_fb_script("cleanup_fb2")
 fb2_utils = load_fb_script("fb2_utils")
 validate_fb2 = load_fb_script("validate_fb2")
+compare_text = load_fb_script("compare_text")
+extract_text = load_fb_script("extract_text")
 
 MINIMAL_FB2 = (
     '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
@@ -280,3 +282,60 @@ def test_check_references_skips_comments():
     tree = etree.parse(io.BytesIO(xml.encode("utf-8")))
     errors = validate_fb2.check_references(tree)
     assert errors == []
+
+
+def _write_minimal_fb2(tmp_path, name, paragraph):
+    path = tmp_path / name
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+        f"<body><section><p>{paragraph}</p></section></body>"
+        "</FictionBook>",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_compare_text_normalizes_middle_dot_placeholder_and_spaces(tmp_path):
+    leading = _write_minimal_fb2(tmp_path, "leading.fb2", "  Текст статьи")
+    placeholder = _write_minimal_fb2(
+        tmp_path,
+        "placeholder.fb2",
+        "\u00b7\u00b7Текст\u00b7\u00b7статьи",
+    )
+
+    is_identical, diff_text, stats = compare_text.compare_files(
+        str(leading), str(placeholder)
+    )
+
+    assert is_identical is True
+    assert diff_text == ""
+    assert stats["lines_original"] == stats["lines_modified"] == 1
+    assert stats["chars_original"] == stats["chars_modified"]
+
+
+def test_compare_text_detects_real_text_loss(tmp_path):
+    original = _write_minimal_fb2(tmp_path, "original.fb2", "Текст статьи.")
+    shortened = _write_minimal_fb2(tmp_path, "shortened.fb2", "Текст.")
+
+    is_identical, diff_text, stats = compare_text.compare_files(
+        str(original), str(shortened)
+    )
+
+    assert is_identical is False
+    assert "-Текст статьи." in diff_text
+    assert "+Текст." in diff_text
+    assert stats["chars_diff"] < 0
+
+
+def test_extract_text_keeps_middle_dot_placeholder(tmp_path):
+    placeholder = _write_minimal_fb2(
+        tmp_path,
+        "placeholder.fb2",
+        "\u00b7\u00b7Текст\u00b7\u00b7статьи",
+    )
+    output = io.StringIO()
+
+    extract_text.extract_text(str(placeholder), output)
+
+    assert output.getvalue() == "\u00b7\u00b7Текст\u00b7\u00b7статьи\n"

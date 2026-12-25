@@ -77,7 +77,7 @@ _SKIP_TAGS = {
 _SKIP_INLINE_TAGS = _SKIP_TAGS | {"head", "title", "link", "meta", "hr"}
 
 
-def _iter_inline_links(nodes: list[Inline]) -> Iterator[Link]:
+def _iter_inline_links(nodes: Sequence[Inline]) -> Iterator[Link]:
     for node in nodes:
         if isinstance(node, _INLINE_WRAPPERS):
             if isinstance(node, Link):

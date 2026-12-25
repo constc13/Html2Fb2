@@ -587,11 +587,89 @@ def test_fetch_text_undecodable_body_is_fetch_error(
 
     with make_client(handler) as client:
         session = _CrawlSession(client=client, timeout=5.0)
-        with pytest.raises(FetchError) as excinfo:
+        with pytest.raises(FetchError, match="Некорректный URL") as excinfo:
             session.fetch_text(
                 broken_url, allowed_hosts=settings.HABR_PAGE_HOSTS
             )
     assert broken_url in str(excinfo.value)
+
+
+def test_fetch_text_invalid_url_from_transport_is_fetch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    freezetime(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.InvalidURL("invalid URL generated during request")
+
+    with make_client(handler) as client:
+        session = _CrawlSession(client=client, timeout=5.0)
+        with pytest.raises(FetchError, match="Некорректный URL"):
+            session.fetch_text(
+                "https://habr.com/broken", allowed_hosts=settings.HABR_PAGE_HOSTS
+            )
+
+
+@pytest.mark.parametrize(
+    ("via_fetch_bytes", "max_bytes"),
+    [(False, None), (True, 0), (True, -1)],
+)
+def test_fetch_raw_requires_positive_max_bytes_before_network(
+    monkeypatch: pytest.MonkeyPatch,
+    via_fetch_bytes: bool,
+    max_bytes: int | None,
+) -> None:
+    freezetime(monkeypatch)
+    records: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        records.append(str(request.url))
+        return httpx.Response(200, content=b"payload", request=request)
+
+    url = "https://api.github.com/repos/owner/repo/readme"
+    with make_client(handler) as client:
+        session = _CrawlSession(client=client, timeout=5.0)
+        with pytest.raises(
+            RuntimeError, match="требуется положительный целый max_bytes"
+        ):
+            if via_fetch_bytes:
+                session.fetch_bytes(
+                    url,
+                    accept="application/vnd.github+json",
+                    allowed_hosts=settings.GITHUB_API_HOSTS,
+                    max_bytes=max_bytes,
+                )
+            else:
+                session._fetch_raw(
+                    url,
+                    accept="application/vnd.github+json",
+                    allowed_hosts=settings.GITHUB_API_HOSTS,
+                    max_bytes=max_bytes,
+                    count_in_budget=False,
+                )
+    assert records == []
+
+
+def test_fetch_bytes_missing_body_is_internal_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"unused", request=request)
+
+    with make_client(handler) as client:
+        session = _CrawlSession(client=client, timeout=5.0)
+
+        def no_result(*args, **kwargs) -> None:
+            return None
+
+        monkeypatch.setattr(session, "_fetch_raw", no_result)
+        with pytest.raises(RuntimeError, match="не получил тело ответа"):
+            session.fetch_bytes(
+                "https://api.github.com/repos/owner/repo/readme",
+                accept="application/vnd.github+json",
+                allowed_hosts=settings.GITHUB_API_HOSTS,
+                max_bytes=1024,
+            )
 
 
 def test_habr_crawl_undecodable_linked_page_is_unavailable(
@@ -627,7 +705,9 @@ def test_habr_crawl_undecodable_linked_page_is_unavailable(
         result = convert_source(SEED_URL, client=client, crawl=True)
 
     assert any(
-        "Недоступна страница" in warning and "1076595" in warning
+        "Недоступна страница" in warning
+        and "1076595" in warning
+        and "Некорректный URL" in warning
         for warning in result.warnings
     )
     root = parse_fb2(result.xml)
