@@ -1211,7 +1211,7 @@ def test_harness_reliability_diagram_renders_as_embedded_image() -> None:
         / "schema4-run-reliability.png"
     )
     assert asset.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    binaries = root.xpath(f"./fb:binary[@id=$id]", namespaces=NS, id=href[1:])
+    binaries = root.xpath("./fb:binary[@id=$id]", namespaces=NS, id=href[1:])
     assert len(binaries) == 1
     assert binaries[0].get("content-type") == "image/png"
     assert base64.b64decode(binaries[0].text or "") == asset.read_bytes()

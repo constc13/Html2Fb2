@@ -65,6 +65,17 @@ from html2fb2.model import (
 from html2fb2.render import render_book_fb2, render_fb2
 from html2fb2.text import _collect_unique_authors
 
+__all__ = [
+    "ConversionError",
+    "CrawlLimitError",
+    "FetchError",
+    "Paragraph",
+    "SourceError",
+    "TableBlock",
+    "Text",
+    "fetch_html",
+]
+
 
 def _build_book(
     source_article: Article,
@@ -371,7 +382,7 @@ def convert_source(
             warnings=warnings,
             extra_image_hosts=extra_image_hosts,
         )
-        return ConversionResult(render_book_fb2(book), warnings)
+        return ConversionResult(render_book_fb2(book, warnings=warnings), warnings)
     _process_images_if_enabled(
         [article],
         enabled=images,
@@ -380,7 +391,7 @@ def convert_source(
         warnings=warnings,
         extra_image_hosts=extra_image_hosts,
     )
-    return ConversionResult(render_fb2(article), warnings)
+    return ConversionResult(render_fb2(article, warnings=warnings), warnings)
 
 
 def html_to_fb2(

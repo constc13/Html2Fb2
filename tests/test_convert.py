@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import os
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import httpx
 import pytest
 from lxml import etree
 
-from html2fb2 import __version__
+from html2fb2 import __version__, settings
 from html2fb2.cli import build_parser
 from html2fb2.convert import (
     ExtractionError,
@@ -31,7 +32,12 @@ ARTICLE_URL = "https://pytex.school/blog/agent-ready-repository?utm_source=test"
 
 
 def test_version() -> None:
-    assert __version__
+    assert __version__ == "0.1.0"
+    assert importlib.metadata.version("html2fb2") == __version__
+
+
+def test_user_agent_uses_package_version() -> None:
+    assert settings.USER_AGENT.endswith(f"html2fb2/{__version__}")
 
 
 def test_parser_accepts_url() -> None:
@@ -120,7 +126,9 @@ def test_html_to_fb2_loads_url_and_sends_user_agent() -> None:
 
     assert len(requests) == 1
     assert str(requests[0].url) == ARTICLE_URL
-    assert "html2fb2" in requests[0].headers.get("user-agent", "")
+    user_agent = requests[0].headers.get("user-agent", "")
+    assert "html2fb2" in user_agent
+    assert f"html2fb2/{__version__}" in user_agent
     assert "Промпт для установки скиллов" in xml
 
 

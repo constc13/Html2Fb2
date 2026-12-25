@@ -55,6 +55,23 @@ from html2fb2.text import (
     _russian_date_text,
 )
 
+__all__ = [
+    "_ChapterIndex",
+    "_article_key",
+    "_book_title_from_chapter_title",
+    "_check_chapter_matches",
+    "_clean_chapter_blocks",
+    "_iter_inline_links",
+    "_missing_parts",
+    "_normalize_space",
+    "_parse_habr_article_url",
+    "_parse_habr_bare_article_id",
+    "_parse_part_title",
+    "_raise_part_gap",
+    "_same_heading_text",
+    "_strip_navigation_list",
+]
+
 # ---------------------------------------------------------------------------
 # Generic semantic article extraction
 

@@ -550,7 +550,23 @@ def _asset_bytes(name: str) -> bytes:
     return (_ASSETS_DIR / name).read_bytes()
 
 
-def _mermaid_image(block: CodeBlock) -> Image | None:
+def _read_asset_bytes(
+    name: str, warnings: list[str] | None
+) -> bytes | None:
+    """Read a bundled asset, falling back to text with a safe warning."""
+    try:
+        return _asset_bytes(name)
+    except OSError:
+        if warnings is not None:
+            warnings.append(
+                f"Не удалось встроить изображение {name}: файл ассета недоступен"
+            )
+        return None
+
+
+def _mermaid_image(
+    block: CodeBlock, warnings: list[str] | None = None
+) -> Image | None:
     """Return the bundled PNG for a known Mermaid block, if one exists."""
     normalized = block.text.replace("\r\n", "\n").replace("\r", "\n").strip()
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
@@ -558,19 +574,21 @@ def _mermaid_image(block: CodeBlock) -> Image | None:
     if asset is None:
         return None
     filename, alt = asset
-    try:
-        data = _asset_bytes(f"mermaid/{filename}")
-    except FileNotFoundError:
+    asset_name = f"mermaid/{filename}"
+    data = _read_asset_bytes(asset_name, warnings)
+    if data is None:
         return None
     return Image(
-        src=f"asset://html2fb2/mermaid/{filename}",
+        src=f"asset://html2fb2/{asset_name}",
         alt=alt,
         data=data,
         content_type="image/png",
     )
 
 
-def _code_block_image(block: CodeBlock) -> Image | None:
+def _code_block_image(
+    block: CodeBlock, warnings: list[str] | None = None
+) -> Image | None:
     """Render known diagrams as pre-rendered PNG images.
 
     The FB2 reader collapses runs of spaces, losing the column alignment of
@@ -591,20 +609,25 @@ def _code_block_image(block: CodeBlock) -> Image | None:
         and sum(1 for line in lines if line.strip()) == 17
         and any(line.lstrip().startswith("n=200 ") for line in lines)
     ):
-        return Image(
-            src=f"asset://html2fb2/{_DIAGRAM_ASSET}",
-            alt=_DIAGRAM_ALT,
-            data=_asset_bytes(_DIAGRAM_ASSET),
-            content_type="image/png",
-        )
-    return _mermaid_image(block)
+        data = _read_asset_bytes(_DIAGRAM_ASSET, warnings)
+        if data is not None:
+            return Image(
+                src=f"asset://html2fb2/{_DIAGRAM_ASSET}",
+                alt=_DIAGRAM_ALT,
+                data=data,
+                content_type="image/png",
+            )
+        return None
+    return _mermaid_image(block, warnings)
 
 
-def _apply_block_overrides(blocks: Sequence[Block]) -> list[Block]:
+def _apply_block_overrides(
+    blocks: Sequence[Block], warnings: list[str] | None = None
+) -> list[Block]:
     result: list[Block] = []
     for block in blocks:
         if isinstance(block, CodeBlock):
-            image = _code_block_image(block)
+            image = _code_block_image(block, warnings)
             if image is not None:
                 result.append(image)
                 continue
@@ -705,11 +728,16 @@ def _serialize_fb2(root: etree._Element) -> str:
     return data.decode("utf-8")
 
 
-def render_fb2(article: Article, *, document_date: date | None = None) -> str:
+def render_fb2(
+    article: Article,
+    *,
+    document_date: date | None = None,
+    warnings: list[str] | None = None,
+) -> str:
     """Render an extracted article as an FB2 2.1 XML string."""
     if not article.title.strip():
         raise ConversionError("Нельзя сформировать FB2 без названия статьи")
-    blocks = _apply_block_overrides(article.blocks)
+    blocks = _apply_block_overrides(article.blocks, warnings)
     sections = _split_sections(blocks)
     if not sections:
         raise ConversionError("В статье нет содержимого для FB2")
@@ -758,14 +786,19 @@ def render_fb2(article: Article, *, document_date: date | None = None) -> str:
     return _serialize_fb2(root)
 
 
-def render_book_fb2(book: Book, *, document_date: date | None = None) -> str:
+def render_book_fb2(
+    book: Book,
+    *,
+    document_date: date | None = None,
+    warnings: list[str] | None = None,
+) -> str:
     """Render an extracted multi-part book as an FB2 2.1 XML string."""
     if not book.title.strip():
         raise ConversionError("Нельзя сформировать FB2 без названия книги")
     if not book.chapters:
         raise ConversionError("В книге нет частей для FB2")
     chapters = [
-        replace(chapter, blocks=_apply_block_overrides(chapter.blocks))
+        replace(chapter, blocks=_apply_block_overrides(chapter.blocks, warnings))
         for chapter in book.chapters
     ]
 

@@ -485,6 +485,44 @@ def test_habr_book_navigation_links_point_to_chapter_sections() -> None:
     assert all("70000" not in href for href in all_links)
 
 
+def test_habr_first_navigation_nested_list_localizes_chapter_links() -> None:
+    nested = (
+        '<li><a href="https://habr.com/ru/company/macloud/blog/700001/">'
+        "Часть 1. Основы</a>"
+        "<ul>"
+        '<li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>"
+        '<li><a href="https://example.org/nested-nav">Внешняя вложенная</a></li>'
+        "</ul></li>\n"
+    )
+    part1_html = load_fixture("habr_part1.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700001/">'
+        "Часть 1. Основы</a></li>\n",
+        f"            {nested}",
+        1,
+    )
+    assert "example.org/nested-nav" in part1_html
+    records: list[str] = []
+    with make_client(
+        make_habr_handler(records, overrides={"700001": part1_html})
+    ) as client:
+        xml = html_to_fb2(PART1_URL, client=client)
+
+    validate_against_xsd(xml)
+    assert _review_reference_errors(xml) == []
+    root = parse_fb2(xml)
+    chapter1 = top_sections(root)[0]
+    assert internal_hrefs(chapter1) == [
+        "#part-1",
+        "#part-2",
+        "#part-2",
+        "#part-3",
+    ]
+    hrefs = chapter1.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert "https://example.org/nested-nav" in hrefs
+    assert not any("70000" in href for href in hrefs)
+
+
 def test_habr_book_can_start_from_url_file_and_needs_network_for_chapters(
     tmp_path: Path,
 ) -> None:

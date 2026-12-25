@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from html2fb2 import __version__
+
 FB2_NS = "http://www.gribuser.ru/xml/fictionbook/2.0"
 XLINK_NS = "http://www.w3.org/1999/xlink"
 
@@ -52,7 +54,7 @@ MD_ANCHOR_ATTR = "data-html2fb2-anchor"
 MD_INTERNAL_LINK_ATTR = "data-html2fb2-internal"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 html2fb2/0.1"
+    f"(KHTML, like Gecko) Chrome/131.0 Safari/537.36 html2fb2/{__version__}"
 )
 
 RU_MONTHS = {
