@@ -2,7 +2,7 @@
 
 - **Проект:** Html2Fb2
 - **Дата:** 2026-12-24
-- **Статус:** in-progress
+- **Статус:** done
 - **Remote:** `constc13/Html2Fb2`
 - **Основание:** двухосевое ревью `code-review` всего проекта на `main`
   (`7bf6844`): Standards — 16 находок (2 hard violation по `settings.X`,
@@ -262,3 +262,46 @@ CI runs `tests`+`posix` с полным suite на Ubuntu, коммиты/мод
   и формата warnings, проверка журнала запросов на `MockTransport`.
 - Первый полный прогон `pytest` на Ubuntu в `posix`: аудит тестов в батче 2 и
   ожидание зелёных CI до включения auto-merge.
+
+## Результат
+
+- Реализация слита в `main` через PR #24 (squash `7c6d423`); CI `tests` и
+  `posix` зелёные (run `51728583769`), `approve` пропущен по правилу
+  self-approval. Ветка `fix/0022-review-remediations` удалена локально и на
+  remote, `main` обновлён ff-only.
+- Коммиты: `16fe7bc` (план), `7fed259` (батч 1, Spec 1–4),
+  `e06f17b` (батч 2, Standards 1–3), `55e73c8` (батч 3, Standards 6–11, 15),
+  `ea813a0` (батч 4, Standards 4, 12, 13), `160b177` (батч 5, Standards 14 +
+  два minor батча 4).
+- Спарринг: Coder всех 5 батчей — `opencode-go/deepseek-v4.1-flash` → `DONE`
+  (по 1 итерации); Reviewer батчей 1–4 — `opencode-go/minimax-m3.1-flash` →
+  `ACCEPT` (5, 2, 1 и 2 minor соответственно); для батча 5 платный запуск
+  Reviewer упёрся в недельный лимит OpenCode Go — по команде пользователя
+  включён бесплатный режим, Reviewer `opencode/muse-ember-1.1-free` →
+  `ACCEPT` (0 findings). Два minor батча 4 (пустая строка в `habr.py`,
+  `typing.TypeVar` → PEP 695 в `_run_bfs_articles`) закрыты в батче 5.
+- Тесты: `uv run --locked pytest -q` → `270 passed, 1 skipped` (Windows;
+  skip — POSIX file mode check в `test_fb_skill_scripts.py`); +13 тестов
+  (батч 1 — 4, батч 2 — 7, батч 4 — 2); список nodeid в батче 5 совпал 1-в-1
+  (271). CI-job `posix` с батча 2 запускает полный `uv run --locked pytest -q`
+  на Ubuntu и зелёный в PR #24.
+- Побайтовые гейты: 11 офлайн-сценариев (SHA-256 XML, warnings и журнал URL
+  запросов) — батч 3: 8/8; батч 4: 10/11 идентичны, единственное отличие —
+  ожидаемое успешное скачивание цепочки редиректов после `.strip()` у
+  `Location`; батч 5 и финальный слепок перед PR — 11/11 совпадение.
+- `validate_against_xsd` с кэшированной XSD-схемой: после двух валидаций
+  `misses=1`; отрицательный контроль отвергает невалидный XML.
+- Wheel (`uv build --out-dir` вне репо) содержит `html2fb2/habr.py`,
+  `mermaid_assets.py`, все 12 Mermaid PNG и схему 4; `uv lock --check` и
+  `git diff --check` чистые.
+- Пересобранная книга
+  `Out/Harness Engenerring - полный курс на русском -Github-justxor.fb2`
+  (README-only режим, как в планах 0019–0021) — `validate_fb2.py` → `VALID`:
+  59 `<section id>`, 13 `<image>`/13 `<binary>` побайтово равны ассетам,
+  55 внутренних ссылок на секции + 13 на изображения, 0 dangling,
+  `flowchart`/`stateDiagram` в `<body>` нет; от прежней книги отличается
+  только `<date>`. Живая сборка с `--crawl --images` (2 909 421 байт,
+  62 `<section id>`) побайтово совпала со сборкой `origin/main` до плана 0022.
+- Осознанно оставшиеся пункты: `srcset` (Standards 5), `USER_AGENT`/версия
+  (Standards 16), вложенные `<ul>` (0006) и прежние follow-up
+  (`compare_text` vs `U+00B7`, настройка `ruff`).
