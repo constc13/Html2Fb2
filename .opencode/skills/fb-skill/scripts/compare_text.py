@@ -37,7 +37,9 @@ def compare_files(file1, file2):
 
     Comparison normalizes U+00B7 layout placeholders to spaces and collapses
     whitespace/trims line edges, so rendering layout differences are ignored
-    while real text changes still produce a diff.
+    while real text changes still produce a diff. Stats (``chars_*`` and line
+    counts) are computed over this normalized text, not raw extract_text.py
+    output.
     """
     # Extract text from both files
     buf1 = io.StringIO()

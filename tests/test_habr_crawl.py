@@ -612,12 +612,20 @@ def test_fetch_text_invalid_url_from_transport_is_fetch_error(
 
 @pytest.mark.parametrize(
     ("via_fetch_bytes", "max_bytes"),
-    [(False, None), (True, 0), (True, -1)],
+    [
+        (False, None),
+        (True, 0),
+        (True, -1),
+        (False, True),
+        (True, False),
+        (False, "1024"),
+        (True, 1024.0),
+    ],
 )
 def test_fetch_raw_requires_positive_max_bytes_before_network(
     monkeypatch: pytest.MonkeyPatch,
     via_fetch_bytes: bool,
-    max_bytes: int | None,
+    max_bytes: int | float | str | bool | None,
 ) -> None:
     freezetime(monkeypatch)
     records: list[str] = []

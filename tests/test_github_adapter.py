@@ -44,7 +44,7 @@ def github_handler(records: list[str], docs: dict[str, bytes | str], **kwargs):
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         records.append(url)
-        prefix = f"https://raw.githubusercontent.com/justxor/Harness_ru/main/"
+        prefix = "https://raw.githubusercontent.com/justxor/Harness_ru/main/"
         if url.startswith(prefix):
             path = url[len(prefix) :]
             if path in docs:
