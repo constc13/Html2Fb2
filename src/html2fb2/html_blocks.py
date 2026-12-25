@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import date
 from urllib.parse import urljoin, urlsplit
 
@@ -304,30 +305,97 @@ def _resolve_media_url(src: str, base_url: str) -> str | None:
     return _display_url(resolved)
 
 
-def _srcset_best_url(srcset: str) -> str | None:
-    best: tuple[float, int, str] | None = None
-    for index, raw_candidate in enumerate(srcset.split(",")):
-        candidate = raw_candidate.strip()
-        if not candidate:
-            continue
-        parts = candidate.split()
-        url = parts[0].strip()
+_SRCSET_WIDTH_RE = re.compile(r"[0-9]+")
+_SRCSET_DENSITY_RE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
+
+
+def _parse_srcset_descriptor(descriptor: str) -> tuple[str, int | float] | None:
+    if descriptor.endswith("w"):
+        number = descriptor[:-1]
+        if not _SRCSET_WIDTH_RE.fullmatch(number):
+            return None
+        width = int(number)
+        if width <= 0:
+            return None
+        return "w", width
+    if descriptor.endswith("x"):
+        number = descriptor[:-1]
+        if not _SRCSET_DENSITY_RE.fullmatch(number):
+            return None
+        density = float(number)
+        if not math.isfinite(density) or density <= 0:
+            return None
+        return "x", density
+    return None
+
+
+def _parse_srcset(srcset: str) -> list[tuple[str, int | float, str]]:
+    """Parse srcset candidates without splitting URLs on embedded commas."""
+    candidates: list[tuple[str, int | float, str]] = []
+    length = len(srcset)
+    position = 0
+    while position < length:
+        while position < length and (
+            srcset[position].isspace() or srcset[position] == ","
+        ):
+            position += 1
+        if position >= length:
+            break
+        start = position
+        while position < length and not srcset[position].isspace():
+            position += 1
+        url = srcset[start:position]
+        descriptor_tokens: list[str] = []
+        if url.endswith(","):
+            url = url.rstrip(",")
+        else:
+            descriptor_start = position
+            while position < length and srcset[position] != ",":
+                position += 1
+            descriptor_text = srcset[descriptor_start:position].strip()
+            if descriptor_text:
+                descriptor_tokens = descriptor_text.split()
+            if position < length and srcset[position] == ",":
+                position += 1
         if not url or url.lower().startswith("data:"):
             continue
-        score = 1.0
-        if len(parts) > 1:
-            descriptor = parts[1].strip().lower()
-            try:
-                if descriptor.endswith("w"):
-                    score = float(descriptor[:-1])
-                elif descriptor.endswith("x"):
-                    score = float(descriptor[:-1]) * 1000.0
-            except ValueError:
-                score = 1.0
-        item = (score, index, url)
-        if best is None or item[:2] > best[:2]:
-            best = item
-    return best[2] if best is not None else None
+        if not descriptor_tokens:
+            candidates.append(("x", 1, url))
+            continue
+        if len(descriptor_tokens) != 1:
+            continue
+        parsed = _parse_srcset_descriptor(descriptor_tokens[0].lower())
+        if parsed is None:
+            continue
+        kind, value = parsed
+        candidates.append((kind, value, url))
+    return candidates
+
+
+def _select_srcset_url(
+    candidates: Sequence[tuple[str, int | float, str]],
+) -> str | None:
+    widths = [(value, url) for kind, value, url in candidates if kind == "w"]
+    pool = widths or [
+        (value, url) for kind, value, url in candidates if kind == "x"
+    ]
+    best_url: str | None = None
+    best_value: int | float | None = None
+    for value, url in pool:
+        if best_value is None or value > best_value:
+            best_value = value
+            best_url = url
+    return best_url
+
+
+def _srcset_best_url(srcset: str) -> str | None:
+    return _select_srcset_url(_parse_srcset(srcset))
+
+
+def _source_srcset_candidates(tag: Tag) -> list[tuple[str, int | float, str]]:
+    return _parse_srcset(str(tag.get("srcset") or "").strip())
 
 
 def _image_from_tag(
@@ -335,56 +403,22 @@ def _image_from_tag(
 ) -> Image | None:
     name = (tag.name or "").lower()
     if name == "img":
-        src = ""
-        srcset = str(tag.get("srcset") or "").strip()
-        if srcset:
-            src = _srcset_best_url(srcset) or ""
+        src = _srcset_best_url(str(tag.get("srcset") or "").strip()) or ""
         if not src:
             src = str(tag.get("src") or "").strip()
         alt = _normalize_space(str(tag.get("alt") or ""))
         if not caption:
             caption = _normalize_space(str(tag.get("title") or ""))
     elif name == "picture":
-        candidates: list[tuple[float, int, str]] = []
-        order = 0
+        candidates: list[tuple[str, int | float, str]] = []
         for source in tag.find_all("source"):
-            srcset = str(source.get("srcset") or "").strip()
-            if not srcset:
-                continue
-            for raw_candidate in srcset.split(","):
-                candidate = raw_candidate.strip()
-                if not candidate:
-                    continue
-                parts = candidate.split()
-                url = parts[0].strip()
-                if not url or url.lower().startswith("data:"):
-                    continue
-                score = 1.0
-                if len(parts) > 1:
-                    descriptor = parts[1].strip().lower()
-                    try:
-                        if descriptor.endswith("w"):
-                            score = float(descriptor[:-1])
-                        elif descriptor.endswith("x"):
-                            score = float(descriptor[:-1]) * 1000.0
-                    except ValueError:
-                        score = 1.0
-                candidates.append((score, order, url))
-                order += 1
+            candidates.extend(_source_srcset_candidates(source))
         img = tag.find("img")
-        img_srcset = str(img.get("srcset") or "").strip() if img is not None else ""
-        if img_srcset:
-            best = _srcset_best_url(img_srcset)
-            if best:
-                candidates.append((0.0, order, best))
-                order += 1
-        img_src = str(img.get("src") or "").strip() if img is not None else ""
-        if img_src:
-            candidates.append((-1.0, order, img_src))
-        if not candidates:
-            return None
-        candidates.sort(key=lambda item: (item[0], -item[1]))
-        src = candidates[-1][2]
+        if img is not None:
+            candidates.extend(_source_srcset_candidates(img))
+        src = _select_srcset_url(candidates) or ""
+        if not src and img is not None:
+            src = str(img.get("src") or "").strip()
         alt = (
             _normalize_space(str(img.get("alt") or ""))
             if img is not None
