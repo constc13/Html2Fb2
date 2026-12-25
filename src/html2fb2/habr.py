@@ -478,6 +478,10 @@ def _localize_navigation_list(
             replace(
                 item,
                 inlines=_localize_nav_inlines(item.inlines, chapter_index),
+                children=[
+                    _localize_navigation_list(child, chapter_index)
+                    for child in item.children
+                ],
             )
             for item in block.items
         ],

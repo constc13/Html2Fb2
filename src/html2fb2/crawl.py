@@ -542,8 +542,12 @@ def _convert_github(
                 book = _collection_book(
                     [placeholder], title=placeholder.title, source_url=repo.url
                 )
-                return ConversionResult(render_book_fb2(book), warnings)
-            return ConversionResult(render_fb2(placeholder), warnings)
+                return ConversionResult(
+                    render_book_fb2(book, warnings=warnings), warnings
+                )
+            return ConversionResult(
+                render_fb2(placeholder, warnings=warnings), warnings
+            )
         start_doc = _GitHubDoc(repo=repo, ref=ref, path=readme_path)
         if not crawl:
             article = _github_article(
@@ -563,7 +567,9 @@ def _convert_github(
                 extra_image_hosts=extra_image_hosts,
                 session=session,
             )
-            return ConversionResult(render_fb2(article), warnings)
+            return ConversionResult(
+                render_fb2(article, warnings=warnings), warnings
+            )
 
         def visit_github(
             doc: _GitHubDoc, preloaded: str | None
@@ -647,7 +653,9 @@ def _convert_github(
             title=articles[0].title,
             source_url=repo.url,
         )
-        return ConversionResult(render_book_fb2(book), warnings)
+        return ConversionResult(
+            render_book_fb2(book, warnings=warnings), warnings
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +696,9 @@ def _convert_habr_crawl(
                 book = _collection_book(
                     [placeholder], title=placeholder.title, source_url=seed_url
                 )
-                return ConversionResult(render_book_fb2(book), warnings)
+                return ConversionResult(
+                    render_book_fb2(book, warnings=warnings), warnings
+                )
         seed_ref = _parse_habr_article_url(seed_article.source_url)
         if seed_ref is None:
             seed_ref = _parse_habr_article_url(seed_url)
@@ -776,4 +786,6 @@ def _convert_habr_crawl(
             lang=seed_article.lang,
             genre=seed_article.genre,
         )
-        return ConversionResult(render_book_fb2(book), warnings)
+        return ConversionResult(
+            render_book_fb2(book, warnings=warnings), warnings
+        )
