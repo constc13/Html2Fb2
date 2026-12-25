@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import SplitResult, urljoin, urlsplit
+from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -60,7 +60,23 @@ def is_http_url(value: str) -> bool:
     return _split_http_url(value) is not None
 
 
-def _decode_url_bytes(raw: bytes) -> str:
+def _normalize_image_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    netloc = host
+    if parts.port is not None and not (
+        (scheme == "http" and parts.port == 80)
+        or (scheme == "https" and parts.port == 443)
+    ):
+        netloc = f"{host}:{parts.port}"
+    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+
+
+def _decode_text_bytes(raw: bytes) -> str:
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -83,7 +99,7 @@ def read_url_file(path: str | Path) -> str:
     if not file_path.is_file():
         raise SourceError(f"Ожидался файл .url, но путь не является файлом: {file_path}")
     try:
-        text = _decode_url_bytes(file_path.read_bytes())
+        text = _decode_text_bytes(file_path.read_bytes())
     except (OSError, UnicodeDecodeError) as exc:
         raise SourceError(f"Не удалось прочитать файл {file_path}: {exc}") from exc
 
@@ -129,10 +145,12 @@ def read_url_file(path: str | Path) -> str:
 def _fetch_html_document(
     url: str,
     *,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     client: httpx.Client | None = None,
 ) -> tuple[str, str]:
     """Download an HTML page and return (html, final_url)."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     display_url = _display_url(url)
     if not is_http_url(url):
         raise SourceError(
@@ -203,10 +221,12 @@ class _FetchedHtml(str):
 def fetch_html(
     url: str,
     *,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     client: httpx.Client | None = None,
 ) -> str:
     """Download an HTML page with timeout and HTTP status checks."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     text, final_url = _fetch_html_document(url, timeout=timeout, client=client)
     return _FetchedHtml(text, final_url)
 
@@ -302,6 +322,54 @@ def _host_allowed(
     return False
 
 
+class _StreamRedirectError(Exception):
+    """Internal signal for redirect failures in the shared stream helper."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+@contextmanager
+def _stream_get_redirects(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    check_hop: Callable[[str, int], None],
+    pause_hop: Callable[[str], None] | None,
+    max_redirects: int,
+) -> Iterator[httpx.Response]:
+    """Stream a GET response, following bounded redirects hop by hop."""
+    current = url
+    redirects = 0
+    while True:
+        check_hop(current, redirects)
+        if pause_hop is not None:
+            pause_hop(current)
+        with client.stream(
+            "GET",
+            current,
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as response:
+            status = response.status_code
+            if status in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location or not location.strip():
+                    raise _StreamRedirectError("location")
+                if redirects >= max_redirects:
+                    raise _StreamRedirectError("limit")
+                redirects += 1
+                # Only GET is issued, so 303 needs no method change.
+                current = urljoin(current, location.strip())
+                continue
+            yield response
+            return
+
+
 class _CrawlSession:
     """Sequential bounded page fetcher shared by Habr and GitHub crawls."""
 
@@ -346,9 +414,7 @@ class _CrawlSession:
         allowed_hosts: frozenset[str] | None,
         display_url: str,
     ) -> Iterator[httpx.Response]:
-        current_url = url
-        redirects = 0
-        while True:
+        def check_hop(current_url: str, redirects: int) -> None:
             if not is_http_url(current_url):
                 raise FetchError(
                     "Поддерживаются только корректные HTTP(S)-URL: "
@@ -367,33 +433,28 @@ class _CrawlSession:
                     f"Запрос {display_url} перенаправлен на неразрешённый "
                     f"домен {host or 'не указан'}"
                 )
-            self._wait_for_host(current_url)
-            with self.client.stream(
-                "GET",
-                current_url,
+
+        try:
+            with _stream_get_redirects(
+                self.client,
+                url,
                 headers=headers,
                 timeout=self.timeout,
-                follow_redirects=False,
+                check_hop=check_hop,
+                pause_hop=self._wait_for_host,
+                max_redirects=settings.CRAWL_MAX_REDIRECTS,
             ) as response:
-                status = response.status_code
-                if status in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location")
-                    if not location or not location.strip():
-                        raise FetchError(
-                            f"Не удалось загрузить {display_url}: "
-                            "редирект без заголовка Location"
-                        )
-                    if redirects >= settings.CRAWL_MAX_REDIRECTS:
-                        raise FetchError(
-                            f"Не удалось загрузить {display_url}: "
-                            "слишком много редиректов"
-                        )
-                    redirects += 1
-                    # fetch_text only issues GET, so 303 needs no method change.
-                    current_url = urljoin(current_url, location.strip())
-                    continue
                 yield response
-                return
+        except _StreamRedirectError as exc:
+            if exc.kind == "location":
+                raise FetchError(
+                    f"Не удалось загрузить {display_url}: "
+                    "редирект без заголовка Location"
+                ) from exc
+            raise FetchError(
+                f"Не удалось загрузить {display_url}: "
+                "слишком много редиректов"
+            ) from exc
 
     def _fetch_raw(
         self,
@@ -504,9 +565,9 @@ class _CrawlSession:
         raw, final_url, encoding = result
         try:
             try:
-                text = raw.decode(encoding) if encoding else _decode_url_bytes(raw)
+                text = raw.decode(encoding) if encoding else _decode_text_bytes(raw)
             except (LookupError, UnicodeDecodeError):
-                text = _decode_url_bytes(raw)
+                text = _decode_text_bytes(raw)
         except (UnicodeError, ValueError) as exc:
             raise FetchError(
                 f"Некорректный URL {display_url}: {_display_url(str(exc))}"

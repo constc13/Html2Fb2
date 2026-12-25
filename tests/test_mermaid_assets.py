@@ -4,7 +4,6 @@ import base64
 import hashlib
 import io
 import re
-import sys
 from pathlib import Path
 
 import httpx
@@ -17,45 +16,21 @@ from html2fb2.model import Article, Book, CodeBlock, Paragraph, Text
 from html2fb2.render import render_book_fb2, render_fb2
 from html2fb2.settings import FB2_NS, XLINK_NS
 
-FIXTURES = Path(__file__).parent / "fixtures"
+from helpers import (
+    load_fb_script,
+    load_fixture,
+    normalize_text,
+    parse_fb2,
+    validate_against_xsd,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "src" / "html2fb2" / "assets" / "mermaid"
-XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
-XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
 NS = {"fb": FB2_NS, "xlink": XLINK_NS}
 REPO_URL = "https://github.com/justxor/Harness_ru"
 RAW_README = "https://raw.githubusercontent.com/justxor/Harness_ru/main/README.md"
-SCRIPTS_DIR = ROOT / ".opencode" / "skills" / "fb-skill" / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-import validate_fb2  # noqa: E402
 
-
-def load_fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8")
-
-
-def parse_fb2(xml: str) -> etree._Element:
-    return etree.fromstring(xml.encode("utf-8"))
-
-
-def validate_against_xsd(xml: str) -> None:
-    if not XSD_PATH.exists():
-        pytest.skip("FB2 XSD schema is not available")
-    fb2_doc = etree.parse(str(XSD_PATH))
-    if XLINK_XSD_PATH.exists():
-        xs_ns = "http://www.w3.org/2001/XMLSchema"
-        xlink_import = etree.Element(f"{{{xs_ns}}}import")
-        xlink_import.set("namespace", XLINK_NS)
-        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
-        fb2_doc.getroot().insert(0, xlink_import)
-    schema = etree.XMLSchema(fb2_doc)
-    root = parse_fb2(xml)
-    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
-
-
-def normalize_text(text: str) -> str:
-    return " ".join(text.split())
+validate_fb2 = load_fb_script("validate_fb2")
 
 
 def fixture_mermaid_blocks() -> list[str]:
@@ -186,21 +161,21 @@ def test_missing_mermaid_asset_falls_back_to_poem_text(
     block = fixture_mermaid_blocks()[0]
     digest = hashlib.sha256(block.encode("utf-8")).hexdigest()
     _, alt = MERMAID_ASSETS[digest]
-    monkeypatch.setitem(MERMAID_ASSETS, digest, ("missing-mermaid-test.png", alt))
+    with monkeypatch.context() as m:
+        m.setitem(MERMAID_ASSETS, digest, ("missing-mermaid-test.png", alt))
 
-    xml = render_fb2(make_article([CodeBlock(block)]))
-    validate_against_xsd(xml)
-    root = parse_fb2(xml)
-    assert root.xpath("./fb:body//fb:image", namespaces=NS) == []
-    assert root.xpath("./fb:binary", namespaces=NS) == []
-    lines = root.xpath("./fb:body//fb:poem//fb:code/text()", namespaces=NS)
-    assert block.splitlines()[0] in lines
-    second = block.splitlines()[1]
-    stripped = second.lstrip(" ")
-    indent = len(second) - len(stripped)
-    assert lines[1] == "\u00b7" * indent + stripped
+        xml = render_fb2(make_article([CodeBlock(block)]))
+        validate_against_xsd(xml)
+        root = parse_fb2(xml)
+        assert root.xpath("./fb:body//fb:image", namespaces=NS) == []
+        assert root.xpath("./fb:binary", namespaces=NS) == []
+        lines = root.xpath("./fb:body//fb:poem//fb:code/text()", namespaces=NS)
+        assert block.splitlines()[0] in lines
+        second = block.splitlines()[1]
+        stripped = second.lstrip(" ")
+        indent = len(second) - len(stripped)
+        assert lines[1] == "\u00b7" * indent + stripped
 
-    monkeypatch.undo()
     restored = render_fb2(make_article([CodeBlock(block)]))
     restored_root = parse_fb2(restored)
     assert len(restored_root.xpath("./fb:body//fb:image", namespaces=NS)) == 1

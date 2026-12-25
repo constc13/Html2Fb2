@@ -25,10 +25,8 @@ from html2fb2.settings import (
     XLINK_NS,
 )
 
-FIXTURES = Path(__file__).parent / "fixtures"
-ROOT = Path(__file__).resolve().parents[1]
-XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
-XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
+from helpers import load_fixture, normalize_text, parse_fb2, validate_against_xsd
+
 NS = {"fb": FB2_NS, "xlink": XLINK_NS}
 
 PYTEX_URL = (
@@ -93,17 +91,6 @@ EXPECTED_LINKS = [
         "code-review",
     ),
 ]
-
-def load_fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8")
-
-
-def parse_fb2(xml: str) -> etree._Element:
-    return etree.fromstring(xml.encode("utf-8"))
-
-
-def normalize_text(text: str) -> str:
-    return " ".join(text.split())
 
 
 def restore_leading_pad(line: str) -> str:
@@ -244,21 +231,6 @@ def fb2_code_block_texts(root: etree._Element) -> list[str]:
     walk(root)
     flush()
     return blocks
-
-
-def validate_against_xsd(xml: str) -> None:
-    if not XSD_PATH.exists():
-        pytest.skip("FB2 XSD schema is not available")
-    fb2_doc = etree.parse(str(XSD_PATH))
-    if XLINK_XSD_PATH.exists():
-        xs_ns = "http://www.w3.org/2001/XMLSchema"
-        xlink_import = etree.Element(f"{{{xs_ns}}}import")
-        xlink_import.set("namespace", XLINK_NS)
-        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
-        fb2_doc.getroot().insert(0, xlink_import)
-    schema = etree.XMLSchema(fb2_doc)
-    root = parse_fb2(xml)
-    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
 
 
 @pytest.fixture(scope="module")
@@ -1169,7 +1141,7 @@ def test_code_block_blank_line_splits_poem_into_stanzas() -> None:
     assert poems[0].xpath("./fb:stanza/fb:v/fb:code", namespaces=NS)
 
 
-def test_code_block_leading_spaces_become_nbsp_and_round_trip() -> None:
+def test_code_block_leading_spaces_become_visible_pad_and_round_trip() -> None:
     source = (
         "Схема\n"
         "\n"
@@ -1314,3 +1286,25 @@ def test_nested_table_text_is_not_duplicated() -> None:
     assert body_text.count("Inner cell") == 1
     assert "Outer" in body_text
     assert "Right" in body_text
+
+
+def test_parse_date_text_reads_ru_months_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2 import settings
+    from html2fb2.text import _parse_date_text
+
+    assert _parse_date_text("5 января 2026") == date(2026, 1, 5)
+    with monkeypatch.context() as m:
+        m.setattr(
+            settings,
+            "RU_MONTHS",
+            {**settings.RU_MONTHS, "тестября": 7},
+        )
+        assert _parse_date_text("15 тестября 2026") == date(2026, 7, 15)
+    assert _parse_date_text("5 января 2026") == date(2026, 1, 5)
+    with monkeypatch.context() as m:
+        m.setattr(settings, "RU_MONTHS", {"марта": 3})
+        assert _parse_date_text("15 марта 2026") == date(2026, 3, 15)
+        assert _parse_date_text("5 января 2026") is None
+    assert _parse_date_text("5 января 2026") == date(2026, 1, 5)

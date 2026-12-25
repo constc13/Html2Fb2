@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -12,8 +12,11 @@ from html2fb2 import settings
 from html2fb2.errors import SourceError
 from html2fb2.fetch import (
     _CrawlSession,
+    _StreamRedirectError,
     _display_url,
     _host_allowed,
+    _normalize_image_url,
+    _stream_get_redirects,
     _use_client,
     is_http_url,
 )
@@ -29,22 +32,6 @@ from html2fb2.model import (
     TableBlock,
     _INLINE_WRAPPERS,
 )
-
-
-def _normalize_image_url(url: str) -> str:
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return url
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    netloc = host
-    if parts.port is not None and not (
-        (scheme == "http" and parts.port == 80)
-        or (scheme == "https" and parts.port == 443)
-    ):
-        netloc = f"{host}:{parts.port}"
-    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
 
 class _ImageSkip(Exception):
@@ -106,81 +93,83 @@ def _fetch_image_bytes(
     max_bytes: int,
     session: _CrawlSession | None = None,
 ) -> tuple[bytes, str]:
-    current = url
     headers = {
         "User-Agent": settings.USER_AGENT,
         "Accept": "image/jpeg,image/png,image/gif,image/*;q=0.5,*/*;q=0.2",
     }
-    for _redirect in range(6):
+
+    def check_hop(current: str, _redirects: int) -> None:
         if not is_http_url(current):
             raise _ImageSkip("некорректный URL изображения")
         parts = urlsplit(current)
         host = (parts.hostname or "").lower()
         if not _host_allowed(host, allowed_hosts):
             raise _ImageSkip(f"домен {host} не разрешён")
-        if session is not None:
-            session._wait_for_host(current)
-        try:
-            with client.stream(
-                "GET",
-                current,
-                headers=headers,
-                timeout=timeout,
-                follow_redirects=False,
-            ) as response:
-                status = response.status_code
-                if status in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location")
-                    if not location:
-                        raise _ImageSkip("редирект без Location")
-                    current = urljoin(current, location)
-                    continue
-                if not (200 <= status < 300):
-                    reason = (
-                        f" {response.reason_phrase}"
-                        if response.reason_phrase
-                        else ""
-                    )
-                    raise _ImageSkip(
-                        f"сервер вернул HTTP {status}{reason}"
-                    )
-                content_type = (
-                    (response.headers.get("content-type") or "")
-                    .split(";")[0]
-                    .strip()
-                    .lower()
+
+    try:
+        with _stream_get_redirects(
+            client,
+            url,
+            headers=headers,
+            timeout=timeout,
+            check_hop=check_hop,
+            pause_hop=(
+                session._wait_for_host if session is not None else None
+            ),
+            max_redirects=settings.CRAWL_MAX_REDIRECTS,
+        ) as response:
+            status = response.status_code
+            if not (200 <= status < 300):
+                reason = (
+                    f" {response.reason_phrase}"
+                    if response.reason_phrase
+                    else ""
                 )
-                content_type = settings._IMAGE_MIME_ALIASES.get(content_type, content_type)
-                is_generic_mime = content_type in settings.IMAGE_GENERIC_MIME_TYPES
-                if not is_generic_mime and content_type not in settings.IMAGE_ALLOWED_TYPES:
-                    raise _ImageSkip(
-                        f"неподдерживаемый тип {content_type or 'не указан'}"
-                    )
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in response.iter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise _ImageTooLarge
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-                actual_type = _sniff_image_type(data)
-                if actual_type is None:
-                    raise _ImageSkip("неподдерживаемая сигнатура изображения")
-                if not is_generic_mime and actual_type != content_type:
-                    raise _ImageSkip(
-                        f"тип {content_type} не совпадает с сигнатурой {actual_type}"
-                    )
-                return data, actual_type
-        except (_ImageSkip, _ImageTooLarge):
-            raise
-        except httpx.TimeoutException as exc:
-            raise _ImageSkip(
-                f"превышен таймаут ({timeout:g} с)"
-            ) from exc
-        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError) as exc:
-            raise _ImageSkip(f"ошибка загрузки: {exc}") from exc
-    raise _ImageSkip("слишком много редиректов")
+                raise _ImageSkip(
+                    f"сервер вернул HTTP {status}{reason}"
+                )
+            content_type = (
+                (response.headers.get("content-type") or "")
+                .split(";")[0]
+                .strip()
+                .lower()
+            )
+            content_type = settings._IMAGE_MIME_ALIASES.get(content_type, content_type)
+            is_generic_mime = content_type in settings.IMAGE_GENERIC_MIME_TYPES
+            if not is_generic_mime and content_type not in settings.IMAGE_ALLOWED_TYPES:
+                raise _ImageSkip(
+                    f"неподдерживаемый тип {content_type or 'не указан'}"
+                )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise _ImageTooLarge
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            actual_type = _sniff_image_type(data)
+            if actual_type is None:
+                raise _ImageSkip("неподдерживаемая сигнатура изображения")
+            if not is_generic_mime and actual_type != content_type:
+                raise _ImageSkip(
+                    f"тип {content_type} не совпадает с сигнатурой {actual_type}"
+                )
+            return data, actual_type
+    except _StreamRedirectError as exc:
+        if exc.kind == "location":
+            raise _ImageSkip("редирект без Location") from exc
+        raise _ImageSkip("слишком много редиректов") from exc
+    except (_ImageSkip, _ImageTooLarge):
+        raise
+    except httpx.TimeoutException as exc:
+        raise _ImageSkip(
+            f"превышен таймаут ({timeout:g} с)"
+        ) from exc
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError) as exc:
+        raise _ImageSkip(
+            f"ошибка загрузки: {_display_url(str(exc))}"
+        ) from exc
 
 
 def _image_hosts_for_article(
@@ -192,9 +181,9 @@ def _image_hosts_for_article(
         host = ""
     hosts = set(settings.IMAGE_EXTERNAL_ALLOWLIST)
     hosts.update(extra_hosts)
-    if host in ("habr.com", "www.habr.com"):
+    if host in settings.HABR_PAGE_HOSTS:
         hosts.update(settings.IMAGE_HOSTS_BY_SITE["habr"])
-    elif host in ("github.com", "www.github.com", "raw.githubusercontent.com"):
+    elif host in settings.IMAGE_HOSTS_BY_SITE["github"]:
         hosts.update(settings.IMAGE_HOSTS_BY_SITE["github"])
     elif host:
         hosts.add(host)
@@ -395,3 +384,25 @@ def _process_images(
                 session=active_session,
             )
             article.blocks = _process_image_blocks(article.blocks, ctx)
+
+
+def _process_images_if_enabled(
+    articles: list[Article],
+    *,
+    enabled: bool,
+    client: httpx.Client | None,
+    timeout: float,
+    warnings: list[str],
+    extra_image_hosts: frozenset[str] = frozenset(),
+    session: _CrawlSession | None = None,
+) -> None:
+    if not enabled:
+        return
+    _process_images(
+        articles,
+        client=client,
+        timeout=timeout,
+        warnings=warnings,
+        extra_image_hosts=extra_image_hosts,
+        session=session,
+    )

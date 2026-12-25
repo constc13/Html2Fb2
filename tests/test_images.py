@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import base64
-import time
 from pathlib import Path
 
 import httpx
 import pytest
-from lxml import etree
 
 from html2fb2 import settings
 from html2fb2.convert import (
@@ -15,10 +13,15 @@ from html2fb2.convert import (
 )
 from html2fb2.settings import FB2_NS, XLINK_NS
 
+from helpers import (
+    freezetime,
+    make_client,
+    normalize_text,
+    parse_fb2,
+    validate_against_xsd,
+)
+
 FIXTURES = Path(__file__).parent / "fixtures"
-ROOT = Path(__file__).resolve().parents[1]
-XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
-XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
 NS = {"fb": FB2_NS, "xlink": XLINK_NS}
 PAGE_URL = "https://example.com/article"
 GITHUB_URL = "https://github.com/justxor/Harness_ru"
@@ -28,29 +31,6 @@ PNG = (FIXTURES / "img_small.png").read_bytes()
 GIF = (FIXTURES / "img_small.gif").read_bytes()
 SVG = (FIXTURES / "img_vector.svg").read_bytes()
 WEBP = (FIXTURES / "img_modern.webp").read_bytes()
-
-
-def parse_fb2(xml: str) -> etree._Element:
-    return etree.fromstring(xml.encode("utf-8"))
-
-
-def validate_against_xsd(xml: str) -> None:
-    if not XSD_PATH.exists():
-        pytest.skip("FB2 XSD schema is not available")
-    fb2_doc = etree.parse(str(XSD_PATH))
-    if XLINK_XSD_PATH.exists():
-        xs_ns = "http://www.w3.org/2001/XMLSchema"
-        xlink_import = etree.Element(f"{{{xs_ns}}}import")
-        xlink_import.set("namespace", XLINK_NS)
-        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
-        fb2_doc.getroot().insert(0, xlink_import)
-    schema = etree.XMLSchema(fb2_doc)
-    root = parse_fb2(xml)
-    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
-
-
-def normalize_text(text: str) -> str:
-    return " ".join(text.split())
 
 
 def make_page(
@@ -64,26 +44,6 @@ def make_page(
 <meta property="og:url" content="{canonical}">
 </head><body><article><h1>{title}</h1>{body}</article></body></html>
 """
-
-
-def freezetime(monkeypatch: pytest.MonkeyPatch) -> tuple[list[float], list[float]]:
-    clock = [0.0]
-    sleeps: list[float] = []
-
-    def fake_monotonic() -> float:
-        return clock[0]
-
-    def fake_sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-        clock[0] += seconds
-
-    monkeypatch.setattr(time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(time, "sleep", fake_sleep)
-    return sleeps, clock
-
-
-def make_client(handler) -> httpx.Client:
-    return httpx.Client(transport=httpx.MockTransport(handler))
 
 
 def image_response(data: bytes, content_type: str, request: httpx.Request) -> httpx.Response:
@@ -724,3 +684,134 @@ def test_markdown_nested_image_in_link_warns_and_preserves_alt(
     assert png_link.xpath(".//fb:image", namespaces=NS)
     assert any("docs/logo.svg" in warning for warning in result.warnings)
     assert any("неподдерживаемый тип image/svg+xml" in warning for warning in result.warnings)
+
+
+def test_image_hosts_read_site_sets_from_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2.images import _image_hosts_for_article
+
+    assert "raw.githubusercontent.com" in _image_hosts_for_article(
+        "https://github.com/o/r"
+    )
+    with monkeypatch.context() as m:
+        m.setattr(
+            settings,
+            "IMAGE_HOSTS_BY_SITE",
+            {
+                **settings.IMAGE_HOSTS_BY_SITE,
+                "github": frozenset({"github.com", "gh-cdn.example"}),
+            },
+        )
+        hosts = _image_hosts_for_article("https://github.com/o/r")
+        assert "gh-cdn.example" in hosts
+        assert "raw.githubusercontent.com" not in hosts
+    assert "raw.githubusercontent.com" in _image_hosts_for_article(
+        "https://github.com/o/r"
+    )
+
+
+def test_image_fetch_error_warning_redacts_url_userinfo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2.fetch import _display_url
+
+    freezetime(monkeypatch)
+    page_url = "https://habr.com/ru/companies/macloud/articles/700100/"
+    image_url = "https://user:secretpass@habrastorage.org/img/cred-test.png"
+    error_messages: list[str] = []
+    records: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == page_url:
+            return httpx.Response(
+                200,
+                text=make_page(
+                    f'<p><img src="{image_url}" alt="Секрет"></p>',
+                    canonical=page_url,
+                ),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        message = f"connect failed for {image_url}"
+        error_messages.append(message)
+        raise httpx.ConnectError(message)
+
+    with make_client(handler) as client:
+        result = convert_source(page_url, client=client, images=True)
+
+    validate_against_xsd(result.xml)
+    assert records == [page_url, "https://habrastorage.org/img/cred-test.png"]
+    assert len(error_messages) == 1
+    assert "secretpass" in error_messages[0]
+    assert "secretpass" in str(httpx.ConnectError(error_messages[0]))
+    assert "secretpass" not in _display_url(error_messages[0])
+    warnings_text = "\n".join(result.warnings)
+    assert "secretpass" not in warnings_text
+    assert any(
+        "ошибка загрузки" in warning and "cred-test.png" in warning
+        for warning in result.warnings
+    )
+
+
+def test_image_redirect_limit_reads_crawl_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    freezetime(monkeypatch)
+    page_url = "https://habr.com/ru/companies/macloud/articles/700100/"
+    start_url = "https://habrastorage.org/img/start.png"
+    hop1_url = "https://habrastorage.org/img/hop1.png"
+    hop2_url = "https://habrastorage.org/img/hop2.png"
+    final_url = "https://habrastorage.org/img/final.png"
+    image_requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == page_url:
+            return httpx.Response(
+                200,
+                text=make_page(
+                    f'<p><img src="{start_url}" alt="Цепочка"></p>',
+                    canonical=page_url,
+                ),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        image_requests.append(url)
+        if url == start_url:
+            return httpx.Response(
+                302, headers={"location": hop1_url}, request=request
+            )
+        if url == hop1_url:
+            return httpx.Response(
+                302, headers={"location": hop2_url}, request=request
+            )
+        if url == hop2_url:
+            return httpx.Response(
+                302, headers={"location": final_url}, request=request
+            )
+        if url == final_url:
+            return image_response(PNG, "image/png", request)
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        with monkeypatch.context() as m:
+            m.setattr(settings, "CRAWL_MAX_REDIRECTS", 1)
+            limited = convert_source(page_url, client=client, images=True)
+
+    validate_against_xsd(limited.xml)
+    assert image_requests == [start_url, hop1_url]
+    assert any("слишком много редиректов" in w for w in limited.warnings)
+    assert len(parse_fb2(limited.xml).xpath("./fb:binary", namespaces=NS)) == 0
+    assert settings.CRAWL_MAX_REDIRECTS == 5
+
+    image_requests.clear()
+    with make_client(handler) as client:
+        full = convert_source(page_url, client=client, images=True)
+
+    validate_against_xsd(full.xml)
+    assert image_requests == [start_url, hop1_url, hop2_url, final_url]
+    assert len(parse_fb2(full.xml).xpath("./fb:binary", namespaces=NS)) == 1
+    assert not any("слишком много редиректов" in w for w in full.warnings)

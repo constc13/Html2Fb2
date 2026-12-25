@@ -46,7 +46,10 @@ IMAGE_HOSTS_BY_SITE = {
 }
 HABR_PAGE_HOSTS = frozenset({"habr.com", "www.habr.com"})
 GITHUB_PAGE_HOSTS = IMAGE_HOSTS_BY_SITE["github"]
+GITHUB_WEB_HOSTS = frozenset({"github.com", "www.github.com"})
 GITHUB_API_HOSTS = frozenset({"api.github.com"})
+MD_ANCHOR_ATTR = "data-html2fb2-anchor"
+MD_INTERNAL_LINK_ATTR = "data-html2fb2-internal"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 html2fb2/0.1"

@@ -31,7 +31,7 @@ from html2fb2.fetch import (
     _display_url,
     _use_client,
 )
-from html2fb2.images import _process_images
+from html2fb2.images import _process_images_if_enabled
 from html2fb2.markdown import (
     _analyze_markdown,
     _markdown_to_html,
@@ -49,18 +49,13 @@ from html2fb2.model import (
     Text,
 )
 from html2fb2.render import render_book_fb2, render_fb2
+from html2fb2.text import _collect_unique_authors
 
 
 @dataclass(frozen=True, slots=True)
 class ConversionResult:
     xml: str
     warnings: list[str]
-
-
-@dataclass(frozen=True, slots=True)
-class _SourceAdapter:
-    name: str
-    matches: Callable[[str | None], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +99,7 @@ def _parse_github_repo_url(url: str) -> _GitHubRepo | None:
         return None
     if parts.scheme.lower() not in ("http", "https"):
         return None
-    if (parts.hostname or "").lower() not in ("github.com", "www.github.com"):
+    if (parts.hostname or "").lower() not in settings.GITHUB_WEB_HOSTS:
         return None
     segments = [unquote(segment) for segment in parts.path.split("/") if segment]
     if len(segments) != 2:
@@ -128,24 +123,7 @@ def _is_habr_source(url: str | None) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
-    return (parts.hostname or "").lower() in ("habr.com", "www.habr.com")
-
-
-_GITHUB_ADAPTER = _SourceAdapter("github", _is_github_source)
-_HABR_ADAPTER = _SourceAdapter("habr", _is_habr_source)
-_GENERIC_ADAPTER = _SourceAdapter("generic", lambda _url: True)
-
-
-def _detect_adapter(url: str | None) -> _SourceAdapter:
-    if _GITHUB_ADAPTER.matches(url):
-        return _GITHUB_ADAPTER
-    if _HABR_ADAPTER.matches(url):
-        return _HABR_ADAPTER
-    return _GENERIC_ADAPTER
-
-
-
-
+    return (parts.hostname or "").lower() in settings.HABR_PAGE_HOSTS
 
 
 def _resolve_repo_relative(path: str) -> str | None:
@@ -246,7 +224,7 @@ def _parse_github_doc_link(
     segments = [unquote(segment) for segment in parts.path.split("/") if segment]
     ref_parts = ref.split("/")
     path = ""
-    if host in ("github.com", "www.github.com"):
+    if host in settings.GITHUB_WEB_HOSTS:
         path_start = 3 + len(ref_parts)
         if len(segments) <= path_start or segments[2].lower() != "blob":
             return None
@@ -329,7 +307,7 @@ def _github_article(
             anchors=analysis.anchors,
         )
 
-    html, _title = _markdown_to_html(
+    html = _markdown_to_html(
         markdown,
         fallback_title=fallback_title,
         author=doc.repo.owner,
@@ -493,6 +471,34 @@ def _unavailable_article(
     )
 
 
+def _run_bfs_articles[_ItemT, _KeyT, _PreloadedT](
+    queue: list[tuple[_ItemT, int, _PreloadedT | None]],
+    scheduled: set[_KeyT],
+    *,
+    visit: Callable[[_ItemT, _PreloadedT | None], tuple[Article, bool]],
+    iter_candidates: Callable[[Article], Iterator[tuple[_KeyT, _ItemT]]],
+) -> list[Article]:
+    """Run the shared FIFO bounded crawl loop and return collected articles."""
+    articles: list[Article] = []
+    while queue:
+        item, depth, preloaded = queue.pop(0)
+        article, expand_links = visit(item, preloaded)
+        articles.append(article)
+        if not expand_links or depth >= settings.CRAWL_MAX_DEPTH:
+            continue
+        for key, next_item in iter_candidates(article):
+            if key in scheduled:
+                continue
+            if len(scheduled) >= settings.CRAWL_MAX_DOCUMENTS:
+                raise CrawlLimitError(
+                    "Превышен лимит документов обхода "
+                    f"({settings.CRAWL_MAX_DOCUMENTS})"
+                )
+            scheduled.add(key)
+            queue.append((next_item, depth + 1, None))
+    return articles
+
+
 def _collection_book(
     chapters: list[Article],
     *,
@@ -501,13 +507,7 @@ def _collection_book(
     lang: str = "",
     genre: str = "",
 ) -> Book:
-    authors: list[str] = []
-    for chapter in chapters:
-        author = chapter.author.strip()
-        if author and author not in authors:
-            authors.append(author)
-    if not authors:
-        authors.append(settings.NEUTRAL_AUTHOR)
+    authors = _collect_unique_authors(chapters)
     first = chapters[0]
     return Book(
         title=title or first.title,
@@ -522,7 +522,6 @@ def _collection_book(
 def _convert_github(
     repo: _GitHubRepo,
     *,
-    source_url: str,
     crawl: bool,
     images: bool,
     client: httpx.Client | None,
@@ -555,24 +554,20 @@ def _convert_github(
                 warnings=warnings,
             )
             articles = [article]
-            if images:
-                _process_images(
-                    articles,
-                    client=http_client,
-                    timeout=timeout,
-                    warnings=warnings,
-                    extra_image_hosts=extra_image_hosts,
-                    session=session,
-                )
+            _process_images_if_enabled(
+                articles,
+                enabled=images,
+                client=http_client,
+                timeout=timeout,
+                warnings=warnings,
+                extra_image_hosts=extra_image_hosts,
+                session=session,
+            )
             return ConversionResult(render_fb2(article), warnings)
 
-        articles: list[Article] = []
-        queue: list[tuple[_GitHubDoc, int, str | None]] = [
-            (start_doc, 0, readme_text)
-        ]
-        scheduled: set[str] = {start_doc.path}
-        while queue:
-            doc, depth, preloaded = queue.pop(0)
+        def visit_github(
+            doc: _GitHubDoc, preloaded: str | None
+        ) -> tuple[Article, bool]:
             if preloaded is not None:
                 markdown = preloaded
             else:
@@ -590,14 +585,14 @@ def _convert_github(
                     warnings.append(
                         f"Недоступен документ {doc.blob_url}: {exc}"
                     )
-                    articles.append(
+                    return (
                         _unavailable_article(
                             doc.blob_url,
                             reason=str(exc),
                             title=posixpath.basename(doc.path),
-                        )
+                        ),
+                        False,
                     )
-                    continue
             try:
                 article = _github_article(
                     doc,
@@ -610,44 +605,43 @@ def _convert_github(
                 if doc is start_doc:
                     raise
                 warnings.append(f"Недоступен документ {doc.blob_url}: {exc}")
-                articles.append(
+                return (
                     _unavailable_article(
                         doc.blob_url,
                         reason=str(exc),
                         title=posixpath.basename(doc.path),
-                    )
+                    ),
+                    False,
                 )
-                continue
-            articles.append(article)
-            if depth >= settings.CRAWL_MAX_DEPTH:
-                continue
+            return article, True
+
+        def iter_github_candidates(
+            article: Article,
+        ) -> Iterator[tuple[str, _GitHubDoc]]:
             for link in _iter_block_links(article.blocks):
                 target_path = _parse_github_doc_link(link.href, repo, ref)
-                if target_path is None or target_path in scheduled:
+                if target_path is None:
                     continue
-                if len(scheduled) >= settings.CRAWL_MAX_DOCUMENTS:
-                    raise CrawlLimitError(
-                        "Превышен лимит документов обхода "
-                        f"({settings.CRAWL_MAX_DOCUMENTS})"
-                    )
-                scheduled.add(target_path)
-                queue.append(
-                    (
-                        _GitHubDoc(repo=repo, ref=ref, path=target_path),
-                        depth + 1,
-                        None,
-                    )
+                yield target_path, _GitHubDoc(
+                    repo=repo, ref=ref, path=target_path
                 )
 
-        if images:
-            _process_images(
-                articles,
-                client=http_client,
-                timeout=timeout,
-                warnings=warnings,
-                extra_image_hosts=extra_image_hosts,
-                session=session,
-            )
+        articles = _run_bfs_articles(
+            [(start_doc, 0, readme_text)],
+            {start_doc.path},
+            visit=visit_github,
+            iter_candidates=iter_github_candidates,
+        )
+
+        _process_images_if_enabled(
+            articles,
+            enabled=images,
+            client=http_client,
+            timeout=timeout,
+            warnings=warnings,
+            extra_image_hosts=extra_image_hosts,
+            session=session,
+        )
         book = _collection_book(
             articles,
             title=articles[0].title,
@@ -721,69 +715,60 @@ def _convert_habr_crawl(
             )
             allowed_blog = first_ref.blog.casefold() if first_ref is not None else None
             seed_key = ("", bare_id)
-        scheduled: set[tuple[str, str]] = {seed_key}
-        queue: list[tuple[str, int, Article | None]] = [
-            (seed_article.source_url, 0, seed_article)
-        ]
-        chapters: list[Article] = []
-        while queue:
-            url, depth, preloaded = queue.pop(0)
+        def visit_habr(
+            url: str, preloaded: Article | None
+        ) -> tuple[Article, bool]:
             if preloaded is not None:
-                article = preloaded
-            else:
-                try:
-                    fetched = session.fetch_text(
-                        url,
-                        accept=(
-                            "text/html,application/xhtml+xml;"
-                            "q=0.9,*/*;q=0.8"
-                        ),
-                        allowed_hosts=settings.HABR_PAGE_HOSTS,
-                    )
-                    assert fetched is not None
-                    html, final_url = fetched
-                    article = extract_article(
-                        html, final_url, include_images=images
-                    )
-                except CrawlLimitError:
-                    raise
-                except (FetchError, ExtractionError) as exc:
-                    warnings.append(
-                        f"Недоступна страница {url}: {exc}"
-                    )
-                    chapters.append(
-                        _unavailable_article(url, reason=str(exc))
-                    )
-                    continue
-            chapters.append(article)
-            if depth >= settings.CRAWL_MAX_DEPTH:
-                continue
+                return preloaded, True
+            try:
+                fetched = session.fetch_text(
+                    url,
+                    accept=(
+                        "text/html,application/xhtml+xml;"
+                        "q=0.9,*/*;q=0.8"
+                    ),
+                    allowed_hosts=settings.HABR_PAGE_HOSTS,
+                )
+                assert fetched is not None
+                html, final_url = fetched
+                article = extract_article(
+                    html, final_url, include_images=images
+                )
+            except CrawlLimitError:
+                raise
+            except (FetchError, ExtractionError) as exc:
+                warnings.append(f"Недоступна страница {url}: {exc}")
+                return _unavailable_article(url, reason=str(exc)), False
+            return article, True
+
+        def iter_habr_candidates(
+            article: Article,
+        ) -> Iterator[tuple[tuple[str, str], str]]:
             for link in _iter_block_links(article.blocks):
                 ref = _parse_habr_article_url(link.href)
                 if ref is None:
                     continue
                 if allowed_blog is not None and ref.blog.casefold() != allowed_blog:
                     continue
-                key = _article_key(ref.blog, ref.article_id)
-                if key in scheduled:
-                    continue
-                if len(scheduled) >= settings.CRAWL_MAX_DOCUMENTS:
-                    raise CrawlLimitError(
-                        "Превышен лимит документов обхода "
-                        f"({settings.CRAWL_MAX_DOCUMENTS})"
-                    )
-                scheduled.add(key)
-                queue.append((ref.canonical_url, depth + 1, None))
+                yield _article_key(ref.blog, ref.article_id), ref.canonical_url
 
-        if images:
-            _process_images(
-                chapters,
-                client=http_client,
-                timeout=timeout,
-                warnings=warnings,
-                extra_image_hosts=extra_image_hosts,
-                session=session,
-            )
+        scheduled: set[tuple[str, str]] = {seed_key}
+        chapters = _run_bfs_articles(
+            [(seed_article.source_url, 0, seed_article)],
+            scheduled,
+            visit=visit_habr,
+            iter_candidates=iter_habr_candidates,
+        )
+
+        _process_images_if_enabled(
+            chapters,
+            enabled=images,
+            client=http_client,
+            timeout=timeout,
+            warnings=warnings,
+            extra_image_hosts=extra_image_hosts,
+            session=session,
+        )
         book = _collection_book(
             chapters,
             title=seed_article.title,

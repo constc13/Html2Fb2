@@ -148,3 +148,7 @@ class Book:
     genre: str
     source_url: str
     chapters: list[Article]
+
+
+def _chapter_anchor(part: int) -> str:
+    return f"part-{part}"

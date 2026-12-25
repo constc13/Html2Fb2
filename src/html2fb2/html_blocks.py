@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from datetime import date
 from urllib.parse import urljoin, urlsplit
 
@@ -74,15 +75,21 @@ _SKIP_TAGS = {
 
 _SKIP_INLINE_TAGS = _SKIP_TAGS | {"head", "title", "link", "meta", "hr"}
 
-_ANCHOR_ATTR = "data-html2fb2-anchor"
-_INTERNAL_LINK_ATTR = "data-html2fb2-internal"
+
+def _iter_inline_links(nodes: list[Inline]) -> Iterator[Link]:
+    for node in nodes:
+        if isinstance(node, _INLINE_WRAPPERS):
+            if isinstance(node, Link):
+                yield node
+            yield from _iter_inline_links(node.children)
 
 
 def _heading_anchor(tag: Tag) -> str | None:
-    value = tag.get(_ANCHOR_ATTR)
+    value = tag.get(settings.MD_ANCHOR_ATTR)
     if not isinstance(value, str) or not value:
         return None
     return value
+
 
 _BLOCK_TAGS = {
     "address",
@@ -394,15 +401,21 @@ def _image_from_tag(
     return Image(src=resolved, alt=alt, caption=caption)
 
 
-def _image_alt_text(tag: Tag) -> str:
-    name = (tag.name or "").lower()
-    if name == "img":
-        return _normalize_space(str(tag.get("alt") or tag.get("title") or ""))
-    if name == "picture":
-        img = tag.find("img")
-        if img is not None:
-            return _normalize_space(str(img.get("alt") or img.get("title") or ""))
-    return ""
+_INLINE_TAG_TO_WRAPPER = {
+    "strong": Strong,
+    "b": Strong,
+    "em": Emphasis,
+    "i": Emphasis,
+    "s": Strike,
+    "del": Strike,
+    "strike": Strike,
+    "code": InlineCode,
+    "kbd": InlineCode,
+    "samp": InlineCode,
+    "tt": InlineCode,
+    "sub": Sub,
+    "sup": Sup,
+}
 
 
 def _inline_from_tag(
@@ -411,79 +424,30 @@ def _inline_from_tag(
     base_url: str,
     allow_links: bool,
     include_images: bool = False,
-    preserve_image_alt: bool = False,
 ) -> list[Inline]:
     name = (tag.name or "").lower()
     if include_images and name in ("img", "picture"):
         image = _image_from_tag(tag, base_url=base_url)
         return [image] if image is not None else []
-    if name in ("img", "picture") and preserve_image_alt:
-        alt = _image_alt_text(tag)
-        return [Text(alt)] if alt else []
     if name in _SKIP_INLINE_TAGS:
         return []
     if name == "br":
         return [Text(" ")]
-    if name in ("strong", "b"):
+    wrapper = _INLINE_TAG_TO_WRAPPER.get(name)
+    if wrapper is not None:
         children = _extract_inlines(
             tag,
             base_url=base_url,
             allow_links=allow_links,
             include_images=include_images,
-            preserve_image_alt=preserve_image_alt,
         )
-        return [Strong(children)] if children else []
-    if name in ("em", "i"):
-        children = _extract_inlines(
-            tag,
-            base_url=base_url,
-            allow_links=allow_links,
-            include_images=include_images,
-            preserve_image_alt=preserve_image_alt,
-        )
-        return [Emphasis(children)] if children else []
-    if name in ("s", "del", "strike"):
-        children = _extract_inlines(
-            tag,
-            base_url=base_url,
-            allow_links=allow_links,
-            include_images=include_images,
-            preserve_image_alt=preserve_image_alt,
-        )
-        return [Strike(children)] if children else []
-    if name in ("code", "kbd", "samp", "tt"):
-        children = _extract_inlines(
-            tag,
-            base_url=base_url,
-            allow_links=allow_links,
-            include_images=include_images,
-            preserve_image_alt=preserve_image_alt,
-        )
-        return [InlineCode(children)] if children else []
-    if name == "sub":
-        children = _extract_inlines(
-            tag,
-            base_url=base_url,
-            allow_links=allow_links,
-            include_images=include_images,
-            preserve_image_alt=preserve_image_alt,
-        )
-        return [Sub(children)] if children else []
-    if name == "sup":
-        children = _extract_inlines(
-            tag,
-            base_url=base_url,
-            allow_links=allow_links,
-            include_images=include_images,
-            preserve_image_alt=preserve_image_alt,
-        )
-        return [Sup(children)] if children else []
+        return [wrapper(children)] if children else []
     if name == "a":
         href = (tag.get("href") or "").strip()
         if allow_links and href:
             if (
                 href.startswith("#")
-                and str(tag.get(_INTERNAL_LINK_ATTR) or "") == "1"
+                and str(tag.get(settings.MD_INTERNAL_LINK_ATTR) or "") == "1"
             ):
                 resolved: str | None = href
             else:
@@ -494,7 +458,6 @@ def _inline_from_tag(
                     base_url=base_url,
                     allow_links=False,
                     include_images=include_images,
-                    preserve_image_alt=include_images,
                 )
                 if children:
                     return [Link(resolved, children)]
@@ -504,14 +467,12 @@ def _inline_from_tag(
             base_url=base_url,
             allow_links=False,
             include_images=include_images,
-            preserve_image_alt=preserve_image_alt,
         )
     return _extract_inlines(
         tag,
         base_url=base_url,
         allow_links=allow_links,
         include_images=include_images,
-        preserve_image_alt=preserve_image_alt,
     )
 
 
@@ -521,7 +482,6 @@ def _extract_inlines(
     base_url: str,
     allow_links: bool = True,
     include_images: bool = False,
-    preserve_image_alt: bool = False,
 ) -> list[Inline]:
     result: list[Inline] = []
     for child in node.children:
@@ -538,7 +498,6 @@ def _extract_inlines(
                     base_url=base_url,
                     allow_links=allow_links,
                     include_images=include_images,
-                    preserve_image_alt=preserve_image_alt,
                 )
             )
     return result
@@ -607,7 +566,6 @@ def _extract_list(
                         base_url=base_url,
                         allow_links=True,
                         include_images=include_images,
-                        preserve_image_alt=include_images,
                     )
                 )
             elif name in _SKIP_INLINE_TAGS:
@@ -618,7 +576,6 @@ def _extract_list(
                     base_url=base_url,
                     allow_links=True,
                     include_images=include_images,
-                    preserve_image_alt=include_images,
                 )
                 if sub_inlines:
                     if inlines:
@@ -631,7 +588,6 @@ def _extract_list(
                         base_url=base_url,
                         allow_links=True,
                         include_images=include_images,
-                        preserve_image_alt=include_images,
                     )
                 )
         result_items.append(
@@ -665,7 +621,6 @@ def _extract_table(
                     base_url=base_url,
                     allow_links=True,
                     include_images=include_images,
-                    preserve_image_alt=include_images,
                 )
             )
             align = (cell.get("align") or "").strip().lower()

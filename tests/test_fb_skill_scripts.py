@@ -1,7 +1,6 @@
 import io
 import os
 import stat
-import sys
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -9,13 +8,11 @@ from pathlib import Path
 import pytest
 from lxml import etree
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1] / ".opencode" / "skills" / "fb-skill" / "scripts"
-sys.path.insert(0, str(SCRIPTS_DIR))
+from helpers import load_fb_script
 
-import cleanup_fb2  # noqa: E402
-import fb2_utils  # noqa: E402
-import validate_fb2  # noqa: E402
-
+cleanup_fb2 = load_fb_script("cleanup_fb2")
+fb2_utils = load_fb_script("fb2_utils")
+validate_fb2 = load_fb_script("validate_fb2")
 
 MINIMAL_FB2 = (
     '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'

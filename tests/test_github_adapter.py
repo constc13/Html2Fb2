@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-import time
-from pathlib import Path
-
 import httpx
 import pytest
-from lxml import etree
 
 from html2fb2 import settings
 from html2fb2.convert import (
@@ -18,66 +14,25 @@ from html2fb2.convert import (
 from html2fb2.crawl import _github_doc_anchor_prefix
 from html2fb2.settings import FB2_NS, XLINK_NS
 
-FIXTURES = Path(__file__).parent / "fixtures"
-ROOT = Path(__file__).resolve().parents[1]
-XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
-XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
+from helpers import (
+    freezetime,
+    load_fixture,
+    make_client,
+    normalize_text,
+    parse_fb2,
+    review_reference_errors as _review_reference_errors,
+    validate_against_xsd,
+)
+
 NS = {"fb": FB2_NS, "xlink": XLINK_NS}
 REPO_URL = "https://github.com/justxor/Harness_ru"
 RAW = "https://raw.githubusercontent.com/justxor/Harness_ru/main"
-
-
-def load_fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8")
-
-
-def parse_fb2(xml: str) -> etree._Element:
-    return etree.fromstring(xml.encode("utf-8"))
-
-
-def validate_against_xsd(xml: str) -> None:
-    if not XSD_PATH.exists():
-        pytest.skip("FB2 XSD schema is not available")
-    fb2_doc = etree.parse(str(XSD_PATH))
-    if XLINK_XSD_PATH.exists():
-        xs_ns = "http://www.w3.org/2001/XMLSchema"
-        xlink_import = etree.Element(f"{{{xs_ns}}}import")
-        xlink_import.set("namespace", XLINK_NS)
-        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
-        fb2_doc.getroot().insert(0, xlink_import)
-    schema = etree.XMLSchema(fb2_doc)
-    root = parse_fb2(xml)
-    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
-
-
-def normalize_text(text: str) -> str:
-    return " ".join(text.split())
 
 
 def restore_leading_pad(line: str) -> str:
     """Map a leading run of the visible filler U+00B7 back to spaces."""
     pad = len(line) - len(line.lstrip("\u00b7"))
     return " " * pad + line[pad:]
-
-
-def make_client(handler) -> httpx.Client:
-    return httpx.Client(transport=httpx.MockTransport(handler))
-
-
-def freezetime(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    clock = [0.0]
-    sleeps: list[float] = []
-
-    def fake_monotonic() -> float:
-        return clock[0]
-
-    def fake_sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-        clock[0] += seconds
-
-    monkeypatch.setattr(time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(time, "sleep", fake_sleep)
-    return sleeps
 
 
 def github_handler(records: list[str], docs: dict[str, bytes | str], **kwargs):
@@ -490,7 +445,7 @@ def test_github_readme_crawl_bfs_documents_and_skips_code_external(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     records: list[str] = []
-    sleeps = freezetime(monkeypatch)
+    sleeps, _clock = freezetime(monkeypatch)
     docs = {"docs/deep/part.md": load_fixture("github_deep.md")}
     with make_client(github_handler(records, docs)) as client:
         result = convert_source(REPO_URL, client=client, crawl=True)
@@ -1053,3 +1008,70 @@ def test_github_raw_cross_host_redirect_root_readme_is_unavailable(
         "Недоступен документ" in warning and "неразрешённый" in warning
         for warning in result.warnings
     )
+
+
+def test_github_readme_heading_anchors_preserve_underscores_and_skip_image_alt() -> None:
+    readme = (
+        "# README\n\n"
+        "[Первый](#foo_bar)\n\n"
+        "[Повтор](#foo_bar-1)\n\n"
+        "[Код](#bar_baz)\n\n"
+        "[Установка](#установка)\n\n"
+        "## foo_bar\n\n"
+        "Текст первого раздела.\n\n"
+        "## foo_bar\n\n"
+        "Текст повторного раздела.\n\n"
+        "## `bar_baz`\n\n"
+        "Текст раздела с кодом.\n\n"
+        "## ![logo](logo.png) Установка\n\n"
+        "Текст установки.\n"
+    )
+    records: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        records.append(url)
+        if url == f"{RAW}/README.md":
+            return httpx.Response(
+                200,
+                text=readme,
+                headers={"content-type": "text/markdown; charset=utf-8"},
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    with make_client(handler) as client:
+        result = convert_source(REPO_URL, client=client)
+
+    validate_against_xsd(result.xml)
+    assert _review_reference_errors(result.xml) == []
+    root = parse_fb2(result.xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    anchor_prefix = _github_doc_anchor_prefix("README.md")
+    expected_titles = [
+        (f"{anchor_prefix}foo_bar", "foo_bar"),
+        (f"{anchor_prefix}foo_bar-1", "foo_bar"),
+        (f"{anchor_prefix}bar_baz", "bar_baz"),
+        (f"{anchor_prefix}установка", "Установка"),
+    ]
+    expected_ids = [anchor_id for anchor_id, _title in expected_titles]
+    hrefs = root.xpath(".//fb:body//fb:a/@xlink:href", namespaces=NS)
+    internal_hrefs = [href for href in hrefs if href.startswith("#")]
+    assert internal_hrefs == [f"#{anchor_id}" for anchor_id in expected_ids]
+    section_ids = body.xpath(".//fb:section/@id", namespaces=NS)
+    assert len(section_ids) == len(set(section_ids))
+    for anchor_id, expected_title in expected_titles:
+        assert section_ids.count(anchor_id) == 1
+        sections = body.xpath(
+            f".//fb:section[@id='{anchor_id}']", namespaces=NS
+        )
+        assert len(sections) == 1
+        title_text = normalize_text(
+            "".join(sections[0].xpath("./fb:title//text()", namespaces=NS))
+        )
+        assert title_text == expected_title
+    body_text = normalize_text("".join(body.itertext()))
+    assert "Текст раздела с кодом." in body_text
+    assert "Текст установки." in body_text
+    assert records == [f"{RAW}/README.md"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import httpx
@@ -21,14 +22,12 @@ from html2fb2.convert import (
 )
 from html2fb2.settings import FB2_NS, XLINK_NS
 
+from helpers import make_client
+
 FIXTURES = Path(__file__).parent / "fixtures"
 FIXTURE_HTML = (FIXTURES / "pytex_article.html").read_text(encoding="utf-8")
 FIXTURE_HTML_PATH = FIXTURES / "pytex_article.html"
 ARTICLE_URL = "https://pytex.school/blog/agent-ready-repository?utm_source=test"
-
-
-def make_client(handler) -> httpx.Client:
-    return httpx.Client(transport=httpx.MockTransport(handler))
 
 
 def test_version() -> None:
@@ -90,7 +89,7 @@ def test_resolve_output_path_existing_directory(tmp_path: Path) -> None:
 
 
 def test_resolve_output_path_directory_with_trailing_separator(tmp_path: Path) -> None:
-    result = resolve_output_path("In/article.url", f"{tmp_path / 'newdir'}\\")
+    result = resolve_output_path("In/article.url", f"{tmp_path / 'newdir'}{os.sep}")
     assert result == tmp_path / "newdir" / "article.fb2"
 
 
@@ -461,3 +460,88 @@ def test_save_fb2_writes_utf8_with_xml_declaration(tmp_path: Path) -> None:
     assert "<first-name>Артём</first-name>" in text
     assert "<last-name>Шумейко</last-name>" in text
     assert raw.endswith(b"\n")
+
+
+def test_convert_source_reads_default_timeout_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2 import settings
+    from html2fb2.convert import convert_source
+
+    default_timeout = settings.DEFAULT_TIMEOUT
+    seen: list[float | None] = []
+    page = (
+        "<html><head><title>Статья</title></head><body><article>"
+        "<h1>Статья</h1><p>Текст статьи.</p>"
+        "</article></body></html>"
+    )
+
+    def fake_fetch(target: str, *, timeout: float | None = None, client=None) -> str:
+        seen.append(timeout)
+        return page
+
+    monkeypatch.setattr("html2fb2.fetch.fetch_html", fake_fetch)
+    with monkeypatch.context() as m:
+        m.setattr(settings, "DEFAULT_TIMEOUT", 7.5)
+        convert_source("https://example.com/article")
+        convert_source("https://example.com/article", timeout=12.0)
+    convert_source("https://example.com/article")
+    assert seen == [7.5, 12.0, default_timeout]
+
+
+def test_wrappers_resolve_default_timeout_dynamically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from html2fb2 import settings
+    from html2fb2.crawl import ConversionResult
+
+    seen: list[float | None] = []
+
+    def fake_convert(source, *, timeout=None, **kwargs):
+        seen.append(timeout)
+        return ConversionResult("<FictionBook/>", [])
+
+    monkeypatch.setattr("html2fb2.convert.convert_source", fake_convert)
+    with monkeypatch.context() as m:
+        m.setattr(settings, "DEFAULT_TIMEOUT", 7.5)
+        html_to_fb2("https://example.com/article")
+        save_fb2("https://example.com/article", tmp_path / "out.fb2")
+        html_to_fb2("https://example.com/article", timeout=12.0)
+    assert seen == [7.5, 7.5, 12.0]
+
+
+def test_fetch_html_document_reads_default_timeout_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2 import settings
+    from html2fb2.fetch import _fetch_html_document
+
+    recorded: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(request.extensions["timeout"]["read"])
+        return httpx.Response(
+            200,
+            text="<html>ok</html>",
+            headers={"content-type": "text/html; charset=utf-8"},
+            request=request,
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(settings, "DEFAULT_TIMEOUT", 7.5)
+        with make_client(handler) as client:
+            html, final_url = _fetch_html_document(
+                "https://example.com/article", client=client
+            )
+    assert html == "<html>ok</html>"
+    assert final_url == "https://example.com/article"
+    assert recorded == [7.5]
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("too slow", request=request)
+
+    with monkeypatch.context() as m:
+        m.setattr(settings, "DEFAULT_TIMEOUT", 7.5)
+        with make_client(slow_handler) as client:
+            with pytest.raises(FetchError, match="7.5 с"):
+                _fetch_html_document("https://example.com/slow", client=client)

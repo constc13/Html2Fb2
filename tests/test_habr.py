@@ -24,10 +24,16 @@ from html2fb2.convert import (
 )
 from html2fb2.settings import FB2_NS, XLINK_NS
 
+from helpers import (
+    load_fixture,
+    make_client,
+    normalize_text,
+    parse_fb2,
+    review_reference_errors as _review_reference_errors,
+    validate_against_xsd,
+)
+
 FIXTURES = Path(__file__).parent / "fixtures"
-ROOT = Path(__file__).resolve().parents[1]
-XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
-XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
 NS = {"fb": FB2_NS, "xlink": XLINK_NS}
 
 PART1_URL = "https://habr.com/ru/company/macloud/blog/700001/"
@@ -48,10 +54,6 @@ PART_TITLES = [
     "Карманная книга по TypeScript. Часть 2. Типы на каждый день",
     "Карманная книга по TypeScript. Часть 3. Сужение типов",
 ]
-
-
-def load_fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8")
 
 
 def insert_after_nav_list(html: str, snippet: str) -> str:
@@ -138,10 +140,6 @@ def test_insert_after_nav_list_handles_quoted_gt_and_unclosed_earlier_list() -> 
     assert insert_after_nav_list(unclosed, snippet) == unclosed_expected
 
 
-def parse_fb2(xml: str) -> etree._Element:
-    return etree.fromstring(xml.encode("utf-8"))
-
-
 def internal_links(element: etree._Element) -> list[etree._Element]:
     return [
         link
@@ -152,29 +150,6 @@ def internal_links(element: etree._Element) -> list[etree._Element]:
 
 def internal_hrefs(element: etree._Element) -> list[str]:
     return [link.get(f"{{{XLINK_NS}}}href") or "" for link in internal_links(element)]
-
-
-def normalize_text(text: str) -> str:
-    return " ".join(text.split())
-
-
-def validate_against_xsd(xml: str) -> None:
-    if not XSD_PATH.exists():
-        pytest.skip("FB2 XSD schema is not available")
-    fb2_doc = etree.parse(str(XSD_PATH))
-    if XLINK_XSD_PATH.exists():
-        xs_ns = "http://www.w3.org/2001/XMLSchema"
-        xlink_import = etree.Element(f"{{{xs_ns}}}import")
-        xlink_import.set("namespace", XLINK_NS)
-        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
-        fb2_doc.getroot().insert(0, xlink_import)
-    schema = etree.XMLSchema(fb2_doc)
-    root = parse_fb2(xml)
-    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
-
-
-def make_client(handler) -> httpx.Client:
-    return httpx.Client(transport=httpx.MockTransport(handler))
 
 
 def make_habr_handler(
@@ -1663,3 +1638,142 @@ def test_habr_repeated_nav_list_preserves_unrelated_punctuation() -> None:
         "700002" in href
         for href in chapter3.xpath(".//fb:a/@xlink:href", namespaces=NS)
     )
+
+
+def test_habr_repeated_nav_list_keeps_spacing_and_brackets_before_surviving_inlines() -> None:
+    from html2fb2.extract import (
+        _ChapterIndex,
+        _article_key,
+        _strip_navigation_list,
+    )
+    from html2fb2.model import ListBlock
+
+    part2_label = "Часть 2. Типы на каждый день"
+    part3_label = "Часть 3. Сужение типов"
+    repeated_items = (
+        '            <li>До <a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, "
+        '<a href="https://example.org/ext-link">Ссылка</a></li>\n'
+        '            <li>A (<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, "
+        '<a href="https://example.org/ext-link">Ссылка</a>)</li>\n'
+        '            <li>До <a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        f"{part3_label}</a>, <strong>Жирный</strong></li>\n"
+        '            <li>A (<a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        f"{part3_label}</a>, <strong>Жирный</strong>)</li>\n"
+        '            <li>До <a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, Текст</li>\n"
+        '            <li>A (<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, Текст)</li>\n"
+        '            <li>Пусто (<a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a>, )</li>\n"
+    )
+    part3_html = load_fixture("habr_part3.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        f"{part2_label}</a></li>\n",
+        repeated_items,
+        1,
+    )
+    assert repeated_items in part3_html
+
+    article = extract_article(part3_html, PART3_URL)
+    chapter_index = _ChapterIndex(
+        by_part={
+            chapter.part: _article_key(chapter.blog, chapter.article_id)
+            for chapter in article.chapters
+        },
+        article_keys=frozenset(
+            _article_key(chapter.blog, chapter.article_id)
+            for chapter in article.chapters
+        ),
+    )
+    nav_blocks = [
+        block for block in article.blocks if isinstance(block, ListBlock)
+    ]
+    assert len(nav_blocks) == 1
+    stripped = _strip_navigation_list(nav_blocks[0], chapter_index)
+    assert stripped is not None
+    rendered = [
+        _review_inline_rendered_text(item.inlines) for item in stripped.items
+    ]
+    assert rendered == [
+        "До Ссылка",
+        "A (Ссылка)",
+        "До Жирный",
+        "A (Жирный)",
+        "До, Текст",
+        "A (Текст)",
+        "Пусто",
+    ]
+
+
+def test_habr_book_repeated_nav_images_are_embedded_and_image_only_item_kept() -> None:
+    image_a = "https://habrastorage.org/i/test-review-0022.png"
+    image_b = "https://habrastorage.org/i/test-review-0022b.png"
+    png = (FIXTURES / "img_small.png").read_bytes()
+    part2_html = load_fixture("habr_part2.html").replace(
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700001/">'
+        "Часть 1. Основы</a></li>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700002/">'
+        "Часть 2. Типы на каждый день</a></li>\n"
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700003/">'
+        "Часть 3. Сужение типов</a></li>\n",
+        '            <li><a href="https://habr.com/ru/company/macloud/blog/700001/">'
+        "Часть 1. Основы</a></li>\n"
+        f'            <li><img src="{image_a}" alt="иконка"> Примечание к схеме</li>\n'
+        f'            <li><img src="{image_b}" alt="только иконка"></li>\n',
+        1,
+    )
+    assert part2_html != load_fixture("habr_part2.html")
+    records: list[str] = []
+    base_handler = make_habr_handler(records, overrides={"700002": part2_html})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url in (image_a, image_b):
+            records.append(url)
+            return httpx.Response(
+                200,
+                content=png,
+                headers={"content-type": "image/png"},
+                request=request,
+            )
+        return base_handler(request)
+
+    with make_client(handler) as client:
+        xml = html_to_fb2(PART1_URL, client=client, images=True)
+
+    validate_against_xsd(xml)
+    assert _review_reference_errors(xml) == []
+    root = parse_fb2(xml)
+    chapter2 = top_sections(root)[1]
+    chapter2_text = normalize_text("".join(chapter2.itertext()))
+    assert "Примечание к схеме" in chapter2_text
+    assert "Часть 1. Основы" not in chapter2_text
+    images = chapter2.xpath(".//fb:image", namespaces=NS)
+    assert [image.get("alt") for image in images] == [
+        "иконка",
+        "только иконка",
+    ]
+    binaries = root.xpath("./fb:binary", namespaces=NS)
+    assert len(binaries) == 2
+    assert all(binary.get("content-type") == "image/png" for binary in binaries)
+    assert all(binary.text for binary in binaries)
+    assert image_a in records
+    assert image_b in records
+
+
+def _review_inline_rendered_text(nodes) -> str:
+    from html2fb2.model import Image, Text
+
+    parts: list[str] = []
+    for node in nodes:
+        if isinstance(node, Text):
+            parts.append(node.text)
+        elif isinstance(node, Image):
+            parts.append(node.alt)
+        else:
+            children = getattr(node, "children", None)
+            if children is not None:
+                parts.append(_review_inline_rendered_text(children))
+    return "".join(parts)

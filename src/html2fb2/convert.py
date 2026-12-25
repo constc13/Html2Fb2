@@ -15,11 +15,10 @@ import httpx
 from html2fb2 import settings
 from html2fb2.crawl import (
     ConversionResult,
-    _GITHUB_ADAPTER,
-    _HABR_ADAPTER,
     _convert_github,
     _convert_habr_crawl,
-    _detect_adapter,
+    _is_github_source,
+    _is_habr_source,
     _parse_github_repo_url,
 )
 from html2fb2.errors import (
@@ -51,7 +50,10 @@ from html2fb2.fetch import (
     is_http_url,
     read_url_file,
 )
-from html2fb2.images import _normalize_image_hosts, _process_images
+from html2fb2.images import (
+    _normalize_image_hosts,
+    _process_images_if_enabled,
+)
 from html2fb2.model import (
     Article,
     Book,
@@ -61,6 +63,7 @@ from html2fb2.model import (
     Text,
 )
 from html2fb2.render import render_book_fb2, render_fb2
+from html2fb2.text import _collect_unique_authors
 
 
 def _build_book(
@@ -198,13 +201,7 @@ def _build_book(
         chapters.append(replace(chapter, blocks=cleaned_blocks))
 
     first = chapters[0]
-    authors: list[str] = []
-    for chapter in chapters:
-        author = chapter.author.strip()
-        if author and author not in authors:
-            authors.append(author)
-    if not authors:
-        authors.append(settings.NEUTRAL_AUTHOR)
+    authors = _collect_unique_authors(chapters)
 
     # A remote source points to the first canonical page; a local file keeps
     # its own src-url even when the book starts from another part.
@@ -279,7 +276,8 @@ def resolve_output_path(
         return Path(out_dir) / default_name
     raw_output = str(output)
     output_path = Path(output)
-    if raw_output.endswith(("/", "\\")) or (output_path.exists() and output_path.is_dir()):
+    separators = ("/", "\\") if os.name == "nt" else ("/",)
+    if raw_output.endswith(separators) or (output_path.exists() and output_path.is_dir()):
         return output_path / default_name
     return output_path
 
@@ -302,26 +300,25 @@ def convert_source(
     source: str | Path,
     *,
     client: httpx.Client | None = None,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     crawl: bool = False,
     images: bool = False,
     image_hosts: Sequence[str] | None = None,
     warnings: list[str] | None = None,
 ) -> ConversionResult:
     """Convert *source* and return FB2 XML together with warnings."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     if warnings is None:
         warnings = []
     extra_image_hosts = _normalize_image_hosts(image_hosts)
     source_text = str(source).strip()
     url = _remote_url_from_source(source_text)
-    adapter = _detect_adapter(url)
-    if adapter is _GITHUB_ADAPTER:
-        assert url is not None
+    if url is not None and _is_github_source(url):
         repo = _parse_github_repo_url(url)
         assert repo is not None
         return _convert_github(
             repo,
-            source_url=url,
             crawl=crawl,
             images=images,
             client=client,
@@ -329,7 +326,7 @@ def convert_source(
             warnings=warnings,
             extra_image_hosts=extra_image_hosts,
         )
-    if adapter is _HABR_ADAPTER and crawl and url is not None:
+    if crawl and url is not None and _is_habr_source(url):
         return _convert_habr_crawl(
             url,
             images=images,
@@ -366,23 +363,23 @@ def convert_source(
             timeout=timeout,
             include_images=images,
         )
-        if images:
-            _process_images(
-                book.chapters,
-                client=client,
-                timeout=timeout,
-                warnings=warnings,
-                extra_image_hosts=extra_image_hosts,
-            )
-        return ConversionResult(render_book_fb2(book), warnings)
-    if images:
-        _process_images(
-            [article],
+        _process_images_if_enabled(
+            book.chapters,
+            enabled=images,
             client=client,
             timeout=timeout,
             warnings=warnings,
             extra_image_hosts=extra_image_hosts,
         )
+        return ConversionResult(render_book_fb2(book), warnings)
+    _process_images_if_enabled(
+        [article],
+        enabled=images,
+        client=client,
+        timeout=timeout,
+        warnings=warnings,
+        extra_image_hosts=extra_image_hosts,
+    )
     return ConversionResult(render_fb2(article), warnings)
 
 
@@ -390,7 +387,7 @@ def html_to_fb2(
     source: str | Path,
     *,
     client: httpx.Client | None = None,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     crawl: bool = False,
     images: bool = False,
     image_hosts: Sequence[str] | None = None,
@@ -402,6 +399,8 @@ def html_to_fb2(
     enables the bounded related-material crawl for Habr and the GitHub README
     adapter; ``images`` opts in to embedding extracted images.
     """
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     return convert_source(
         source,
         client=client,
@@ -417,7 +416,7 @@ def save_fb2(
     output: str | Path | None = None,
     *,
     client: httpx.Client | None = None,
-    timeout: float = settings.DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     out_dir: str | Path = "Out",
     crawl: bool = False,
     images: bool = False,
@@ -425,6 +424,8 @@ def save_fb2(
     warnings: list[str] | None = None,
 ) -> Path:
     """Convert *source*, atomically save the FB2 file, and return its path."""
+    if timeout is None:
+        timeout = settings.DEFAULT_TIMEOUT
     source_text = str(source).strip()
     output_path = resolve_output_path(source_text, output, out_dir=out_dir)
     result = convert_source(

@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import re
-import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
-from lxml import etree
 
 from html2fb2 import settings
 from html2fb2.cli import main
@@ -20,41 +18,19 @@ from html2fb2.convert import (
 from html2fb2.fetch import _CrawlSession
 from html2fb2.settings import FB2_NS, XLINK_NS
 
-FIXTURES = Path(__file__).parent / "fixtures"
-ROOT = Path(__file__).resolve().parents[1]
-XSD_PATH = ROOT / ".opencode" / "skills" / "fb-skill" / "references" / "fb21.xsd"
-XLINK_XSD_PATH = XSD_PATH.with_name("xlink.xsd")
+from helpers import (
+    freezetime,
+    load_fixture,
+    make_client,
+    normalize_text,
+    parse_fb2,
+    validate_against_xsd,
+)
+
 NS = {"fb": FB2_NS, "xlink": XLINK_NS}
 SEED_ID = "1076594"
 SEED_URL = f"https://habr.com/ru/companies/macloud/articles/{SEED_ID}/"
 SEED_TITLE = "Старт обхода Habr"
-
-
-def load_fixture(name: str) -> str:
-    return (FIXTURES / name).read_text(encoding="utf-8")
-
-
-def parse_fb2(xml: str) -> etree._Element:
-    return etree.fromstring(xml.encode("utf-8"))
-
-
-def validate_against_xsd(xml: str) -> None:
-    if not XSD_PATH.exists():
-        pytest.skip("FB2 XSD schema is not available")
-    fb2_doc = etree.parse(str(XSD_PATH))
-    if XLINK_XSD_PATH.exists():
-        xs_ns = "http://www.w3.org/2001/XMLSchema"
-        xlink_import = etree.Element(f"{{{xs_ns}}}import")
-        xlink_import.set("namespace", XLINK_NS)
-        xlink_import.set("schemaLocation", XLINK_XSD_PATH.resolve().as_uri())
-        fb2_doc.getroot().insert(0, xlink_import)
-    schema = etree.XMLSchema(fb2_doc)
-    root = parse_fb2(xml)
-    assert schema.validate(root), "\n".join(str(error) for error in schema.error_log)
-
-
-def normalize_text(text: str) -> str:
-    return " ".join(text.split())
 
 
 def make_habr_page(
@@ -88,26 +64,6 @@ def make_habr_page(
 </body>
 </html>
 """
-
-
-def make_client(handler) -> httpx.Client:
-    return httpx.Client(transport=httpx.MockTransport(handler))
-
-
-def freezetime(monkeypatch: pytest.MonkeyPatch) -> tuple[list[float], list[float]]:
-    clock = [0.0]
-    sleeps: list[float] = []
-
-    def fake_monotonic() -> float:
-        return clock[0]
-
-    def fake_sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-        clock[0] += seconds
-
-    monkeypatch.setattr(time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(time, "sleep", fake_sleep)
-    return sleeps, clock
 
 
 def test_habr_crawl_bfs_hierarchy_depth_cycle_and_dedupe(
@@ -877,3 +833,123 @@ def test_cli_prints_collected_warnings_on_crawl_error(
     assert "html2fb2: ошибка:" in captured.err
     assert "лимит документов" in captured.err
     assert not output.exists()
+
+
+def test_cli_crawl_unavailable_linked_page_writes_fb2_with_warning_and_keeps_other_content(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    freezetime(monkeypatch)
+    available_url = "https://habr.com/ru/companies/macloud/articles/1076595/"
+    unavailable_url = "https://habr.com/ru/companies/macloud/articles/1076596/"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == SEED_URL:
+            return httpx.Response(
+                200,
+                text=load_fixture("habr_crawl_seed.html"),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        if url == available_url:
+            return httpx.Response(
+                200,
+                text=make_habr_page("1076595", "Статья A", "<p>Текст A.</p>"),
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+        if url == unavailable_url:
+            return httpx.Response(500, text="server error", request=request)
+        return httpx.Response(404, text="not found", request=request)
+
+    output = tmp_path / "crawl-offline.fb2"
+    mock_client = make_client(handler)
+    monkeypatch.setattr(
+        httpx, "Client", lambda *args, **kwargs: mock_client
+    )
+    exit_code = main([SEED_URL, "-o", str(output), "--crawl"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert output.exists()
+    xml = output.read_text(encoding="utf-8")
+    assert xml.strip()
+    validate_against_xsd(xml)
+    root = parse_fb2(xml)
+    body = root.find("./fb:body", namespaces=NS)
+    assert body is not None
+    body_text = normalize_text("".join(body.itertext()))
+    assert "Материал недоступен" in body_text
+    assert "Текст A." in body_text
+    assert unavailable_url in body_text
+    body_hrefs = body.xpath(".//fb:a/@xlink:href", namespaces=NS)
+    assert unavailable_url in body_hrefs
+    assert captured.err.strip()
+    assert "html2fb2: предупреждение:" in captured.err
+    assert "Недоступна страница" in captured.err
+    assert unavailable_url in captured.err
+
+
+def test_habr_hosts_are_read_from_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2.crawl import _is_habr_source
+    from html2fb2.extract import (
+        _parse_habr_article_url,
+        _parse_habr_bare_article_id,
+    )
+    from html2fb2.images import _image_hosts_for_article
+
+    mirror_article = "https://habr-mirror.example/ru/companies/test/articles/12345/"
+    mirror_bare = "https://habr-mirror.example/ru/articles/12345/"
+    assert _parse_habr_article_url(mirror_article) is None
+    assert _parse_habr_bare_article_id(mirror_bare) is None
+    assert not _is_habr_source(mirror_article)
+    assert "habrastorage.org" not in _image_hosts_for_article(mirror_bare)
+
+    with monkeypatch.context() as m:
+        m.setattr(settings, "HABR_PAGE_HOSTS", frozenset({"habr-mirror.example"}))
+        ref = _parse_habr_article_url(mirror_article)
+        assert ref is not None
+        assert ref.article_id == "12345"
+        assert _parse_habr_bare_article_id(mirror_bare) == "12345"
+        assert _is_habr_source(mirror_article)
+        assert "habrastorage.org" in _image_hosts_for_article(mirror_bare)
+        assert _parse_habr_bare_article_id("https://habr.com/ru/articles/12345/") is None
+        assert not _is_habr_source("https://habr.com/ru/articles/12345/")
+        habr_hosts = _image_hosts_for_article(
+            "https://habr.com/ru/companies/test/articles/12345/"
+        )
+        assert "habrastorage.org" not in habr_hosts
+        assert "habr.com" in habr_hosts
+
+    assert _parse_habr_article_url(mirror_article) is None
+    assert _parse_habr_bare_article_id("https://habr.com/ru/articles/12345/") == "12345"
+    assert _is_habr_source("https://habr.com/ru/articles/12345/")
+    assert "habrastorage.org" in _image_hosts_for_article(
+        "https://www.habr.com/ru/companies/test/articles/12345/"
+    )
+
+
+def test_github_web_hosts_are_read_from_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from html2fb2.crawl import _parse_github_repo_url
+
+    assert _parse_github_repo_url(
+        "https://raw.githubusercontent.com/o/r/main/README.md"
+    ) is None
+    repo = _parse_github_repo_url("https://github.com/o/r")
+    assert repo is not None
+    assert repo.owner == "o"
+    assert repo.repo == "r"
+    with monkeypatch.context() as m:
+        m.setattr(settings, "GITHUB_WEB_HOSTS", frozenset({"gh-mirror.example"}))
+        mirror_repo = _parse_github_repo_url("https://gh-mirror.example/o/r")
+        assert mirror_repo is not None
+        assert mirror_repo.owner == "o"
+        assert mirror_repo.repo == "r"
+        assert _parse_github_repo_url("https://github.com/o/r") is None
+    assert _parse_github_repo_url("https://github.com/o/r") is not None

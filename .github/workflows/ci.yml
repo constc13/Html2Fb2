@@ -43,4 +43,4 @@ jobs:
           version: "0.14.0"
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run --locked pytest tests/test_fb_skill_scripts.py -q
+      - run: uv run --locked pytest -q
